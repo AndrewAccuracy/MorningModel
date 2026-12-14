@@ -1,3 +1,5 @@
+> Historical setup notes. For current structure and operations, see [the maintenance guide](../maintenance.md).
+
 # AI + Finance International Morning Brief
 
 This repository has been configured as a daily AI and finance email digest.

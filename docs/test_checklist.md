@@ -2,12 +2,12 @@
 
 ## Local Test
 
-- Run `uv sync`.
+- Run `uv sync` and `uv run python -m pytest`.
 - Copy `.env.local.example` to `.env.local` and fill in local secrets.
 - Confirm the model variables in `.env.local` match your provider.
 - Run `./run.sh`.
-- Confirm the run either sends email or creates `daily-digest-YYYY-MM-DD.md`.
-- Confirm only `AI Top 10`, `AI Research & Safety Top 10`, `Finance Top 10`, and diagnostics are present.
+- Confirm the run either sends email or creates `outputs/digests/daily-digest-YYYY-MM-DD.md` and `.html`.
+- Confirm `AI Top 15`, `AI Research & Safety Top 15`, `Finance Top 15`, `China Economy Top 15`, and diagnostics are present.
 
 ## Secrets Check
 
@@ -26,7 +26,7 @@
 
 - Confirm the subject is `[Morning Brief] AI + Finance Daily Digest | YYYY-MM-DD`.
 - Confirm the body is Chinese.
-- Confirm AI, AI Research & Safety, and Finance sections render cleanly in the email client.
+- Confirm AI, AI Research & Safety, Finance, and China Economy sections render cleanly in the email client.
 - Confirm each item includes original title, source, summary, and importance or market impact.
 
 ## Duplicate News Check
@@ -35,3 +35,10 @@
 - Run a second time after a successful output.
 - Confirm `max_age = "last-digest"` reduces repeated stories.
 - Check whether similar titles still recur across feeds; if so, tighten the collection filter or remove duplicate-heavy sources.
+
+## Preview and Maintenance
+
+- Run `sh scripts/preview_run.sh`; confirm it saves `outputs/previews/dry-run-digest-YYYY-MM-DD.html` without sending mail or submitting digest history.
+- Run `uv run python scripts/cleanup_old_data.py --dry-run` before manual cleanup.
+- Confirm feedback memory and scheduler state are preserved.
+- See [maintenance guide](maintenance.md) for directory ownership and retention.
