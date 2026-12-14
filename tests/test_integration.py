@@ -59,8 +59,8 @@ max_articles = 5
         )
         mock_feed.entries.append(entry)
 
-    with patch("better_morning.rss_fetcher.feedparser.parse", return_value=mock_feed):
-        from better_morning.rss_fetcher import RSSFetcher
+    with patch("better_morning.sources.rss_fetcher.feedparser.parse", return_value=mock_feed):
+        from better_morning.sources.rss_fetcher import RSSFetcher
 
         fetcher = RSSFetcher(collection_config.feeds)
         articles = fetcher.fetch_articles(collection_config.name)
@@ -113,13 +113,13 @@ max_articles = 5
         )
         mock_feed.entries.append(entry)
 
-    from better_morning.rss_fetcher import RSSFetcher
-    from better_morning.content_extractor import ContentExtractor
-    from better_morning.llm_summarizer import LLMSummarizer
+    from better_morning.sources.rss_fetcher import RSSFetcher
+    from better_morning.sources.content_extractor import ContentExtractor
+    from better_morning.editorial.llm_summarizer import LLMSummarizer
 
     fetcher = RSSFetcher(collection_config.feeds)
 
-    with patch("better_morning.rss_fetcher.feedparser.parse", return_value=mock_feed):
+    with patch("better_morning.sources.rss_fetcher.feedparser.parse", return_value=mock_feed):
         articles = fetcher.fetch_articles(collection_config.name)
 
     assert len(articles) == 2
@@ -146,7 +146,7 @@ max_articles = 5
 
     with patch.object(extractor, "get_content", side_effect=mock_get_content):
         with patch(
-            "better_morning.llm_summarizer.litellm.acompletion",
+            "better_morning.editorial.llm_summarizer.litellm.acompletion",
             side_effect=[first_response, second_response],
         ):
             processed = []
@@ -188,7 +188,7 @@ name = "Bad Feed"
     global_config = GlobalConfig()
     collection_config = load_collection(str(collection_path), global_config)
 
-    from better_morning.rss_fetcher import RSSFetcher
+    from better_morning.sources.rss_fetcher import RSSFetcher
 
     fetcher = RSSFetcher(collection_config.feeds)
     articles = fetcher.fetch_articles(collection_config.name)
@@ -266,8 +266,8 @@ name = "Test Feed"
         )
         mock_feed.entries.append(entry)
 
-    with patch("better_morning.rss_fetcher.feedparser.parse", return_value=mock_feed):
-        from better_morning.rss_fetcher import RSSFetcher
+    with patch("better_morning.sources.rss_fetcher.feedparser.parse", return_value=mock_feed):
+        from better_morning.sources.rss_fetcher import RSSFetcher
 
         fetcher = RSSFetcher(collection_config.feeds)
         articles = fetcher.fetch_articles(collection_config.name)
@@ -345,9 +345,9 @@ name = "Test Feed"
         )
         mock_feed.entries.append(entry)
 
-    from better_morning.rss_fetcher import RSSFetcher
+    from better_morning.sources.rss_fetcher import RSSFetcher
 
-    with patch("better_morning.rss_fetcher.feedparser.parse", return_value=mock_feed):
+    with patch("better_morning.sources.rss_fetcher.feedparser.parse", return_value=mock_feed):
         fetcher = RSSFetcher(collection_config.feeds)
         articles = fetcher.fetch_articles(collection_config.name)
 
@@ -406,8 +406,8 @@ name = "Test Feed"
         )
         mock_feed.entries.append(entry)
 
-    with patch("better_morning.rss_fetcher.feedparser.parse", return_value=mock_feed):
-        from better_morning.rss_fetcher import RSSFetcher
+    with patch("better_morning.sources.rss_fetcher.feedparser.parse", return_value=mock_feed):
+        from better_morning.sources.rss_fetcher import RSSFetcher
 
         fetcher = RSSFetcher(collection_config.feeds)
         articles = fetcher.fetch_articles(collection_config.name, max_age="2d")

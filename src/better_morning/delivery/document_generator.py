@@ -1,5 +1,7 @@
 import smtplib
+import base64
 import html as html_module
+from email.mime.image import MIMEImage
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from typing import Dict, List, Optional
@@ -13,9 +15,15 @@ from pathlib import Path
 from urllib.parse import urlencode
 from bs4 import BeautifulSoup
 
-from .config import OutputSettings, GlobalConfig, get_secret
-from .rss_fetcher import Article
-from .article_utils import extract_domain, extract_topic_keywords
+from better_morning.config import OutputSettings, GlobalConfig, get_secret
+from better_morning.models import Article
+from better_morning.article_utils import extract_domain, extract_topic_keywords
+from better_morning.editorial.finance_weekly import FinanceWeeklyReview
+from better_morning.editorial.reading_guide import ReadingGuide
+from .reading_layout import (
+    comparisons_html, enrich_news_html, guide_markdown, highlights_html,
+    market_html, section_markdown,
+)
 
 
 class DocumentGenerator:
@@ -30,14 +38,14 @@ class DocumentGenerator:
             "如果你更喜欢邮件回复，建议统一用下面这个开头话术，这样系统更容易自动识别，而且更省 token：\n\n"
             "```text\n"
             "主题建议：Re: MorningModel Feedback\n\n"
-            "晨报反馈：栏目=AI Top 10；来源 techcrunch.com 降权，理由：重复多 | 主题 agents 优先，理由：值得长期跟踪\n"
+            "晨报反馈：栏目=AI Top 15；来源 techcrunch.com 降权，理由：重复多 | 主题 agents 优先，理由：值得长期跟踪\n"
             "```\n\n"
             "如果你想手动录入，也可以直接运行这些命令：\n\n"
             "```bash\n"
-            "python scripts/record_feedback.py --collection \"AI Top 10\" --kind source --target techcrunch.com --action deprioritize --reason \"重复多\"\n"
-            "python scripts/record_feedback.py --collection \"AI Top 10\" --kind source --target openai.com --action trust --reason \"一手来源\"\n"
-            "python scripts/record_feedback.py --collection \"AI Top 10\" --kind topic --target agents --action prefer --reason \"值得长期跟踪\"\n"
-            "python scripts/record_feedback.py --collection \"Finance Top 10\" --kind topic --target ecb --action deprioritize --reason \"同题过密\"\n"
+            "python scripts/record_feedback.py --collection \"AI Top 15\" --kind source --target techcrunch.com --action deprioritize --reason \"重复多\"\n"
+            "python scripts/record_feedback.py --collection \"AI Top 15\" --kind source --target openai.com --action trust --reason \"一手来源\"\n"
+            "python scripts/record_feedback.py --collection \"AI Top 15\" --kind topic --target agents --action prefer --reason \"值得长期跟踪\"\n"
+            "python scripts/record_feedback.py --collection \"Finance Top 15\" --kind topic --target ecb --action deprioritize --reason \"同题过密\"\n"
             "```\n\n"
             "Action options:\n"
             "- Source: `trust`, `watch`, `deprioritize`, `block`\n"
@@ -91,9 +99,7 @@ class DocumentGenerator:
         }
         all_digests.append(new_digest)
         
-        # Keep only the most recent digests (double the context size to have some buffer)
-        max_stored = max(self.global_config.context_digest_size * 2, 10)
-        all_digests = all_digests[-max_stored:]
+        # Scheduled retention removes expired days only after weekly publication.
         
         # Save back to file
         try:
@@ -126,12 +132,14 @@ class DocumentGenerator:
 
     def _section_title(self, collection_name: str) -> str:
         normalized = collection_name.lower()
+        if "china" in normalized and "econom" in normalized:
+            return "中国经济 Top 15"
         if "research" in normalized or "safety" in normalized:
-            return "AI Research & Safety Top 10"
+            return "AI Research & Safety Top 15"
         if "ai" in normalized:
-            return "AI Top 10"
+            return "AI Top 15"
         if "finance" in normalized:
-            return "Finance Top 10"
+            return "Finance Top 15"
         return collection_name
 
     def _generate_one_line_take(self, collection_summaries: Dict[str, str]) -> str:
@@ -160,8 +168,8 @@ class DocumentGenerator:
                 else "Not enough high-quality content today to identify a clear main thread."
             )
 
-        has_ai  = "AI Top 10" in available_sections
-        has_fin = "Finance Top 10" in available_sections
+        has_ai  = "AI Top 15" in available_sections
+        has_fin = "Finance Top 15" in available_sections
 
         if is_chinese:
             if has_ai and has_fin:
@@ -282,6 +290,8 @@ class DocumentGenerator:
         collection_errors: Optional[Dict[str, str]] = None,
         one_line_take: Optional[str] = None,
         articles_by_collection: Optional[Dict[str, List[Article]]] = None,
+        weekly_reviews: Optional[Dict[str, FinanceWeeklyReview]] = None,
+        reading_guide: Optional[ReadingGuide] = None,
     ) -> str:
         """Generates a newspaper-style HTML email with only summaries; feed report is collapsed."""
         _EMPTY_SUMMARIES = {
@@ -299,14 +309,22 @@ class DocumentGenerator:
 
         sections_html = ""
         for collection_name, summary in collection_summaries.items():
-            if (
-                not summary
-                or summary in _EMPTY_SUMMARIES
-                or summary.startswith("[ERROR:")
-                or summary.startswith("[Error:")
-            ):
-                continue
+            if summary and summary.startswith(("[ERROR:", "[Error:")):
+                summary = "本期栏目暂时无法生成，待下次更新。"
+            elif not summary or summary in _EMPTY_SUMMARIES:
+                summary = "本期暂无符合筛选条件的新内容。"
             section_title = html_module.escape(self._section_title(collection_name))
+            # Keep news headlines consistent even when the model omits bold markup.
+            summary = re.sub(
+                r"^(\d+\.[ \t]+)([^\n]+)$",
+                lambda match: (
+                    match.group(0)
+                    if match.group(2).startswith("**")
+                    else f"{match.group(1)}**{match.group(2)}**"
+                ),
+                summary,
+                flags=re.MULTILINE,
+            )
             content_html = markdown2.markdown(
                 summary, extras=["fenced-code-blocks", "tables"]
             )
@@ -315,6 +333,12 @@ class DocumentGenerator:
                 collection_name,
                 (articles_by_collection or {}).get(collection_name, []),
             )
+            content_html = enrich_news_html(content_html, collection_name, reading_guide)
+            content_html = comparisons_html(reading_guide, collection_name) + content_html
+            review = (weekly_reviews or {}).get(collection_name)
+            if review:
+                content_html = market_html(review, reading_guide, collection_name) + content_html
+                content_html += f'<div class="weekly-reading">{markdown2.markdown(review.reading_markdown)}</div>'
             sections_html += f"""
     <div class="section">
       <div class="section-title">{section_title}</div>
@@ -372,6 +396,30 @@ class DocumentGenerator:
   .section-content li{{margin-bottom:14px;}}
   .section-content p{{margin:0 0 10px;}}
   .section-content strong{{font-weight:bold;}}
+  .section-content{{overflow-wrap:anywhere;}}
+  .section-content h4{{font: bold 14px/1.8 Georgia,'Times New Roman',serif;margin:16px 0 10px;}}
+  .section-content table{{width:100%;table-layout:fixed;border-collapse:collapse;margin:12px 0;font-size:13px;}}
+  .section-content th,.section-content td{{padding:7px 6px;border-bottom:1px solid #ddd;vertical-align:top;text-align:left;overflow-wrap:anywhere;}}
+  .reading-guide{{padding:20px 32px;border-bottom:1px solid #ddd;background:#faf8f4;font-size:14px;line-height:1.8;}}
+  .reading-guide h2{{font-size:15px;margin:0 0 12px;}}
+  .reading-guide ul,.reading-guide ol{{margin:0;padding-left:22px;}}
+  .reading-guide li{{margin-bottom:12px;}}
+  .reading-guide a,.section-content a{{color:#1a1a1a;}}
+  .reading-ref,.visual-source,.research-caveat{{font-size:12px;color:#666;}}
+  .reading-ref a{{color:#666;}}
+  .article-visual{{margin:14px 0;padding:10px 12px;background:#faf8f4;border-left:2px solid #b6c2c9;}}
+  .article-visual h5{{margin:0 0 8px;font-size:14px;}}
+  .article-visual p{{margin-bottom:0;}}
+  .research-label{{display:block;font-weight:bold;color:#315d75;margin-top:10px;}}
+  .research-caveat{{margin-top:10px;}}
+  .company-comparison{{margin-bottom:20px;}}
+  .weekly-reading{{border-top:1px solid #ddd;margin-top:22px;padding-top:8px;}}
+  .weekly-review{{border-top:1px solid #ddd;margin-top:22px;padding-top:8px;}}
+  .weekly-review h4{{font-family:inherit;font-size:14px;line-height:1.8;margin:16px 0 10px;}}
+  .weekly-review table{{width:100%;border-collapse:collapse;margin:12px 0;font-size:13px;}}
+  .weekly-review th,.weekly-review td{{padding:5px 8px;border-bottom:1px solid #ddd;text-align:right;}}
+  .weekly-review th:first-child,.weekly-review td:first-child{{text-align:left;}}
+  .weekly-review ul{{padding-left:22px;margin:0;}}
   .article-feedback{{display:inline-block;position:relative;margin-left:4px;vertical-align:baseline;font-family:'Helvetica Neue',Arial,sans-serif;}}
   .article-feedback summary{{display:inline-block;width:12px;height:12px;padding:0;border:0;background:transparent;color:#aaa;font-size:0;line-height:1;cursor:pointer;list-style:none;vertical-align:baseline;}}
   .article-feedback summary::-webkit-details-marker{{display:none;}}
@@ -409,7 +457,8 @@ class DocumentGenerator:
     <div class="lede-label">今日主线</div>
     <div class="lede-text">{one_line}</div>
   </div>
-  {sections_html}
+    {highlights_html(reading_guide)}
+    {sections_html}
   <div class="footer-area">
     <details>
       <summary>Feed 抓取报告</summary>
@@ -420,10 +469,10 @@ class DocumentGenerator:
       <div class="diag feedback-howto">
         <p>建议邮件主题以 <code>Re: MorningModel Feedback</code> 开头。</p>
         <p>推荐邮件回复统一以 <code>晨报反馈：</code> 开头，例如：</p>
-        <pre>晨报反馈：栏目=AI Top 10；来源 techcrunch.com 降权，理由：重复多 | 主题 agents 优先，理由：值得长期跟踪</pre>
+        <pre>晨报反馈：栏目=AI Top 15；来源 techcrunch.com 降权，理由：重复多 | 主题 agents 优先，理由：值得长期跟踪</pre>
         <p>如果你想手动录入，也可以运行命令：</p>
-        <pre>python scripts/record_feedback.py --collection "AI Top 10" --kind source --target techcrunch.com --action deprioritize --reason "重复多"</pre>
-        <pre>python scripts/record_feedback.py --collection "AI Top 10" --kind topic --target agents --action prefer --reason "值得长期跟踪"</pre>
+        <pre>python scripts/record_feedback.py --collection "AI Top 15" --kind source --target techcrunch.com --action deprioritize --reason "重复多"</pre>
+        <pre>python scripts/record_feedback.py --collection "AI Top 15" --kind topic --target agents --action prefer --reason "值得长期跟踪"</pre>
       </div>
     </details>
     {errors_html}
@@ -443,14 +492,21 @@ class DocumentGenerator:
         collection_errors: Optional[Dict[str, str]] = None,
         one_line_take: Optional[str] = None,
         search_memory_reports: Optional[Dict[str, str]] = None,
+        weekly_reviews: Optional[Dict[str, FinanceWeeklyReview]] = None,
+        reading_guide: Optional[ReadingGuide] = None,
     ) -> str:
         """Formats the digest with collection sections and a one-line take."""
         title = f"# AI + Finance Daily Brief - {date.strftime('%Y-%m-%d')}"
 
-        overview_parts = []
+        overview_parts = [guide_markdown(reading_guide)]
         for collection_name, summary in collection_summaries.items():
             overview_parts.append(f"## {self._section_title(collection_name)}\n")
-            overview_parts.append(summary)
+            review = (weekly_reviews or {}).get(collection_name)
+            if review:
+                overview_parts.append(review.market_markdown)
+            overview_parts.append(section_markdown(summary, collection_name, reading_guide))
+            if review:
+                overview_parts.append(review.reading_markdown)
         overview_parts.append("## One-line Take\n")
         overview_parts.append(
             one_line_take or self._generate_one_line_take(collection_summaries)
@@ -556,7 +612,8 @@ class DocumentGenerator:
         return "\n\n".join(final_document_parts)
 
     def send_via_email(
-        self, subject: str, body: str, recipient_email: str, raw_html: bool = False
+        self, subject: str, body: str, recipient_email: str, raw_html: bool = False,
+        message_kind: str = "digest",
     ) -> bool:
         if (
             not self.output_settings.smtp_server
@@ -582,13 +639,30 @@ class DocumentGenerator:
                 return False
 
             # Create message with HTML content
-            msg = MIMEMultipart()
+            msg = MIMEMultipart("related")
             msg["From"] = smtp_username
             msg["To"] = ", ".join(recipient_emails)
             msg["Subject"] = subject
 
-            # Attach only the HTML part
+            # Embed charts as related PNG parts; mail clients need Content-ID images.
+            images = []
+            if "data:image/png;base64," in html_body:
+                soup = BeautifulSoup(html_body, "html.parser")
+                for node in soup.find_all("img"):
+                    source = node.get("src", "")
+                    if not source.startswith("data:image/png;base64,"):
+                        continue
+                    image_bytes = base64.b64decode(source.split(",", 1)[1], validate=True)
+                    content_id = f"morningmodel-chart-{len(images) + 1}"
+                    image_part = MIMEImage(image_bytes, _subtype="png")
+                    image_part.add_header("Content-ID", f"<{content_id}>")
+                    image_part.add_header("Content-Disposition", "inline", filename=f"{content_id}.png")
+                    images.append(image_part)
+                    node["src"] = f"cid:{content_id}"
+                html_body = str(soup)
             msg.attach(MIMEText(html_body, "html"))
+            for image_part in images:
+                msg.attach(image_part)
 
             if self.output_settings.smtp_port == 465:
                 with smtplib.SMTP_SSL(
@@ -611,24 +685,24 @@ class DocumentGenerator:
                     server.login(smtp_username, smtp_password)
                     server.send_message(msg, to_addrs=recipient_emails)
             print(
-                "Email digest sent successfully to "
+                f"Email {message_kind} sent successfully to "
                 + ", ".join(recipient_emails)
             )
             return True
         except Exception as e:
             import traceback
-            print(f"Error sending email digest: {type(e).__name__}: {e}")
+            print(f"Error sending email {message_kind}: {type(e).__name__}: {e}")
             traceback.print_exc()
             return False
 
     def create_github_release(
         self, tag_name: str, release_name: str, body: str, repo_slug: str
-    ):
+    ) -> bool:
         if not self.output_settings.github_token_env:
             print(
                 "Error: GitHub token environment variable not configured. Cannot create GitHub release."
             )
-            return
+            return False
 
         try:
             github_token = get_secret(
@@ -654,7 +728,9 @@ class DocumentGenerator:
             print(
                 f"GitHub release '{release_name}' created successfully at {response.json()['html_url']}"
             )
+            return True
         except requests.exceptions.RequestException as e:
             print(f"Error creating GitHub release: {e}")
         except Exception as e:
             print(f"An unexpected error occurred while creating GitHub release: {e}")
+        return False

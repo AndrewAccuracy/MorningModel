@@ -1,0 +1,9 @@
+{
+  "provenance": "人工制定的历史定向清单，依据当期保留的四篇原文；用于检验跨栏目选取和事实保留。保留原文不是完整候选全集，分数不能代表整期召回率。",
+  "events": [
+    {"id": "token-economizer", "event_pattern": "TokenEconomizer|token.economizer", "summary_pattern": "TokenEconomizer|token.*节省|token.*效率|推理.*成本", "allowed_statuses": ["reported", "claimed"]},
+    {"id": "china-industrial-output", "event_pattern": "industrial|工业增加值", "summary_pattern": "工业增加值|工业生产", "allowed_statuses": ["reported", "claimed"]},
+    {"id": "oil-price-and-exports", "event_pattern": "crude|oil|原油", "summary_pattern": "原油|石油", "allowed_statuses": ["reported"]},
+    {"id": "anthropic-shareholding", "event_pattern": "Anthropic|anthropic", "summary_pattern": "(?s)(?=.*Amazon|.*亚马逊)(?=.*Google|.*谷歌)", "allowed_statuses": ["reported", "claimed"]}
+  ]
+}

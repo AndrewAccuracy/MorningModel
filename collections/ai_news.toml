@@ -1,24 +1,31 @@
-name = "AI Top 10"
-max_age = "7d"
+name = "AI Top 15"
+discovery_queries = [
+  "AI model release",
+  "AI agents infrastructure",
+  "AI regulation",
+]
+max_age = "1d"
 
 collection_prompt = """
-请输出“AI Top 10”。
+请输出“AI Top 5”。
 每条包括：
 1. 原文标题
 2. 来源
 3. 2-4 句中文摘要
 4. 1 句“入选优势”
 优先选择国际影响力强、信息密度高、方向性强的 AI 新闻。
+优先关注 OpenAI、Anthropic、Google DeepMind 等实验室的一手研究、技术报告、系统卡和论文解析；
+说明研究解决的问题、主要方法或证据、局限及对模型能力或产业方向的影响，并保留原文链接。
 排序规则：全球影响力、方向性、信息密度、与产业格局的关系、是否值得今天继续追踪。
 “入选优势”必须说明这条相对于普通 AI 新闻的优势：全球影响力、产业方向、技术/产品变化、竞争格局或后续可追踪性。
 这不是泛科技新闻列表。融资、事故、诉讼、人物观点、商业模式和单家公司新闻可以入选，
 但必须能连接到一条更大的 AI 主线：基础模型能力、agent 落地、算力/数据基础设施、
 开源生态、AI 资本开支周期、平台竞争、监管/责任框架、安全风险或企业采用曲线。
-如果只是孤立事件，不能说明 AI 行业走向，就不要列入 AI Top 10。
+如果只是孤立事件，不能说明 AI 行业走向，就不要列入 AI Top 5。
 """
 
 [llm_settings]
-n_most_important_news = 10
+n_most_important_news = 5
 k_words_each_summary = 140
 
 [filter_settings]
@@ -26,6 +33,7 @@ filter_query = """
 Include only entries that are genuinely important for an international AI observer.
 Keep:
 - frontier models
+- first-party research papers, technical reports, system cards, and substantive research explainers from major AI labs
 - AI agents
 - inference / training infrastructure
 - open-source models with meaningful ecosystem impact
@@ -53,6 +61,20 @@ url = "https://feed.infoq.com/anthropic/"
 name = "InfoQ Anthropic"
 max_articles = 10
 follow_article_links = false
+
+[[feeds]]
+# Anthropic does not publish an official RSS feed. This community-maintained feed
+# indexes its research page and links each item to the original anthropic.com post.
+url = "https://raw.githubusercontent.com/Olshansk/rss-feeds/main/feeds/feed_anthropic_research.xml"
+name = "Anthropic Research (community feed, original links)"
+max_articles = 12
+follow_article_links = true
+credibility_tier = 5
+readership_tier = 4
+filter_query = """
+Include substantive Anthropic research, technical reports, model evaluations, interpretability, safety, agent, and scientific-AI work with broad implications.
+Exclude thin announcements and promotional posts without research findings or technical detail.
+"""
 
 [[feeds]]
 url = "https://deepmind.google/blog/rss.xml"
@@ -207,4 +229,28 @@ filter_query = """
 Include only posts with broader AI product, labor, education, policy, or adoption implications.
 Personal experiments or essays are allowed when they reveal a meaningful AI capability, adoption pattern, labor/education shift, product strategy, or risk.
 Exclude narrow anecdotes that do not connect to a broader AI trend.
+"""
+
+[[feeds]]
+url = "https://engineering.fb.com/category/ai-research/feed/"
+name = "Meta Engineering AI Research"
+max_articles = 10
+follow_article_links = false
+credibility_tier = 5
+readership_tier = 4
+filter_query = """
+Include Meta posts with significant model, agent, training, inference, safety,
+or open-source implications. Exclude narrow ad-tech and internal tooling posts.
+"""
+
+[[feeds]]
+url = "https://www.microsoft.com/en-us/research/blog/feed/"
+name = "Microsoft Research Blog"
+max_articles = 10
+follow_article_links = false
+credibility_tier = 5
+readership_tier = 4
+filter_query = """
+Include research with broad implications for frontier models, agents, evaluation,
+AI safety, infrastructure, or scientific AI. Exclude narrow academic results.
 """

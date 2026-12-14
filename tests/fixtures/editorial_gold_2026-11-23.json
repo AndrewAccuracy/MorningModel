@@ -1,0 +1,7 @@
+{
+  "provenance": "人工制定的定向回归清单；基于11月20日作者公告、11月21日Lean社区声明及本地保留原文。不是报告期完整事件全集，分数仅用于这些案例。",
+  "events": [
+    {"id": "riemann-development", "event_pattern": "riemann|黎曼", "summary_pattern": "(?s)(?=.*(?:黎曼|Riemann))(?=.*Claude)", "allowed_statuses": ["claimed", "independently_verified"]},
+    {"id": "vault-particle-research", "event_pattern": "vault|粒子", "summary_pattern": "vault|粒子", "allowed_statuses": ["reported", "claimed"]}
+  ]
+}

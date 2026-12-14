@@ -8,12 +8,12 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from better_morning.feedback_memory import FeedbackMemory
+from better_morning.memory.feedback_memory import FeedbackMemory
 
 
 def main() -> int:
     parser = argparse.ArgumentParser(description="Record manual source/topic feedback for Better Morning.")
-    parser.add_argument("--collection", default=None, help='Optional collection scope, e.g. "AI Top 10".')
+    parser.add_argument("--collection", default=None, help='Optional collection scope, e.g. "AI Top 15".')
     parser.add_argument("--kind", choices=["source", "topic"], required=True)
     parser.add_argument("--target", required=True, help="Domain like techcrunch.com or topic like agents")
     parser.add_argument("--action", required=True, help="Source: trust/watch/deprioritize/block. Topic: prefer/watch/deprioritize/block")

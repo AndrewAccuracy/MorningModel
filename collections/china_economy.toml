@@ -1,0 +1,177 @@
+name = "China Economy Top 15"
+discovery_queries = [
+  "China economy policy",
+  "PBOC monetary policy",
+  "China stock market regulation",
+]
+max_age = "1d"
+follow_article_links = false
+
+collection_prompt = """
+请输出“中国经济 Top 5”，覆盖最近一天的经济政策、产业经济和 A 股市场动态。
+这不是仅收录重大宏观政策的栏目。只要近期有可核实、对读者有用的新信息，下面两类都可入选：
+1. 【政策与经济】国务院及部委政策、人民银行货币与信贷、财政与税收、房地产、消费、产业和
+   资本市场制度，以及 GDP、就业、物价、PMI、贸易、社融等数据。包括重要政策的执行进展和行业影响。
+2. 【A股市场】上证指数、深证成指、创业板指、沪深300的已发生走势，成交额、市场涨跌广度、
+   行业轮动、ETF与融资资金变化、银行板块，以及影响后续市场的政策、盈利、利率和外部事件。
+   有明确数据的收盘综述、资金和行业变化可独立入选，不必附带新政策；同一交易日的重复收评合并。
+不收录工商银行专项公司公告、股东会、分红和人事调整等事项；银行相关内容仅保留有宏观或市场意义的行业变化。
+输出目标为5条独立且有原文依据的新闻；政策经济与市场动态均应覆盖。
+先合并重复事件，再从候选中的其他政策、行业、资金和市场事件补足5条，不足时如实少选。
+不要把每类数量设为硬配额；用其他合格政策、产业或市场新闻补位，不要补旧闻。
+
+每条使用与其他栏目一致的编号列表：首行用 **加粗标题**，标题以【政策与经济】或【A股市场】
+开头并保留原文标题；下一行写“来源：”并附 Markdown 原文链接；正文用2-4句中文说明发布日期、事实、
+关键数字、为什么值得关注、接下来要核实什么，最后另起一行写“入选优势：...”。不使用额外标题、字号或字体样式。
+市场内容应区分“已发生的走势/资金数据”和“后续观察或推断”；明确数据所属交易日或统计区间。
+不把机构预测写成确定走势，不编造实时行情、目标点位、收益承诺或具体股票买卖指令。
+政策区分公布、征求意见、实施；宏观数据区分同比、环比、累计。
+同一政策的发布与解读，应合并成一条并保留关键差异。
+无新信息的重复报道、营销活动、泛泛看多看空评论不单独占条数。
+"""
+
+[llm_settings]
+n_most_important_news = 5
+candidate_multiplier = 5
+fill_to_target = true
+k_words_each_summary = 180
+collection_summary_prompt_template = """
+你是中国经济晨报编辑。今天：{today}。
+栏目范围：{user_guideline}
+
+往期摘要（仅用于去重，不得作为本期事实来源）：
+{context_section}
+
+本期候选原文与摘要（以下是唯一可引用的事实来源）：
+{concatenated_summaries}
+
+现在输出最终编号列表，目标为{n_most_important_news}条；候选足够时必须达到该数量，每条是一个独立事件，不是一个文档。
+必须先合并同一事件再确定条数，不能用重复文件凑数：
+- 同一个月份CPI/PPI发布及其官方解读合成一条物价观察；不能把原始数据和解读拆开重复讲。
+- 同一交易日的大盘收评合成一条；单独的资金流向、ETF、行业变化可各占一条，但必须有新的独立信息。
+- 若候选包含可核实的A股走势或资金动态，必须保留此类内容，不能只输出宏观政策。
+排版与其他三个栏目完全一致，每条严格使用以下结构，不使用额外标题、字号或字体样式。
+标题类别选择【政策与经济】或【A股市场】，标题整行必须加粗。格式示例：
+1. **【政策与经济】原文标题**
+来源：([来源名称](原文链接))
+正文用2-4句说明发布日期或交易日、关键事实与数字、可能的传导或后续观察。
+入选优势：一句话说明入选理由。
+发布日期按北京时间写自然日，不展示内部UTC时间字段。遇到乱码或无法核实的PDF不得猜测人名、议案、金额或时间。
+明确区分已发生走势与未来推断，不作买卖建议。
+同一事件合并后，继续从其他候选独立事件补齐目标条数，提交前逐条计数；不能因前几个主题已覆盖就提前结束。
+候选确实不足时如实少报，不得编造未披露政策、实时行情或未来涨跌。
+只输出编号列表，不写栏目标题、开场白或结语。
+"""
+
+[filter_settings]
+filter_query = """
+Include recent, verifiable Chinese economic policies, policy implementation,
+macroeconomic releases, and material sector developments. Also include factual
+A-share index/sector performance, closing-market reviews, turnover, breadth,
+ETF/funding/margin-finance changes and evidence-based explanations of market drivers;
+these market updates do NOT require a new national policy to qualify.
+Exclude ICBC-specific company announcements, shareholder meetings, dividends and
+personnel changes. Banking stories must have broader macro or market significance.
+Exclude unrelated ceremonial news, promotional PR, unsupported stock tips or
+price predictions, repeated slogans, and forms with no substantive new information.
+"""
+
+[[feeds]]
+url = "https://www.stats.gov.cn/sj/zxfb/rss.xml"
+name = "国家统计局 · 最新发布"
+max_articles = 20
+credibility_tier = 5
+readership_tier = 4
+
+[[feeds]]
+url = "https://www.stats.gov.cn/sj/sjjd/rss.xml"
+name = "国家统计局 · 数据解读"
+max_articles = 15
+credibility_tier = 5
+readership_tier = 4
+
+[[feeds]]
+url = "https://www.pbc.gov.cn/goutongjiaoliu/113456/2986536/index.html"
+name = "中国人民银行 · 新闻"
+max_articles = 15
+follow_article_links = false
+credibility_tier = 5
+readership_tier = 4
+filter_query = """
+Include substantive monetary-policy, credit, liquidity, financial-market,
+property-financing and macroprudential announcements, implementation updates,
+or speeches with concrete policy signals. Include operational notices when
+amounts or rate changes add material liquidity or market information.
+Exclude ceremonial meetings, repeated statements and routine notices with no new signal.
+"""
+
+[[feeds]]
+url = "https://www.chinanews.com.cn/rss/finance.xml"
+name = "中国新闻网 · 财经"
+max_articles = 50
+follow_article_links = false
+credibility_tier = 4
+readership_tier = 4
+filter_query = """
+Include Chinese economic policy, macro data, policy implementation, sector changes,
+and factual A-share closing reviews, index/sector performance, turnover, fund flows,
+and explanations of market drivers, even without new national policy.
+Exclude ICBC-specific company announcements, shareholder meetings, dividends and personnel changes.
+Exclude promotional PR, unrelated lifestyle news and unsupported price predictions.
+"""
+
+[[feeds]]
+url = "https://www.chinanews.com.cn/rss/china.xml"
+name = "中国新闻网 · 时政"
+max_articles = 30
+follow_article_links = false
+credibility_tier = 4
+readership_tier = 4
+filter_query = """
+Include government decisions, regulations, policy implementation and official
+announcements with economic, fiscal, industry, employment or capital-market relevance.
+Include material regional economic policy with clear sector impact.
+Exclude unrelated diplomacy, ceremonial and political personnel news.
+"""
+
+[[feeds]]
+url = "https://www.gov.cn/zhengce/zuixin/ZUIXINZHENGCE.json"
+feed_type = "gov_policy"
+name = "中国政府网 · 最新政策"
+max_articles = 30
+credibility_tier = 5
+readership_tier = 5
+
+[[feeds]]
+url = "https://np-listapi.eastmoney.com/comm/web/getNewsByColumns?client=web&biz=web_news_col&column=353&order=1&needInteractData=0&page_index=1&page_size=100&req_trace=morningmodel&fields=code,showTime,title,mediaName,summary,url&types=1,20"
+feed_type = "eastmoney"
+name = "东方财富 · 证券要闻"
+include_title_pattern = "A股|沪指|上证|深证|创业板|科创|沪深|ETF|融资|两融|资金|板块|银行|证券|证监|回购|分红|股东|资本市场"
+max_articles = 50
+credibility_tier = 4
+readership_tier = 5
+filter_query = """
+Include factual A-share/H-share market reviews and changes in major Chinese indices,
+turnover, breadth, sectors, ETF/margin/funding flows, banking-sector conditions,
+securities regulation, and identifiable drivers or upcoming events relevant to China.
+Exclude ICBC-specific company announcements, shareholder meetings, dividends and personnel changes.
+Include foreign macro events only when a concrete Chinese-market transmission is explained.
+Exclude stock-picking lists, unsupported targets, marketing and unrelated foreign-market moves.
+"""
+
+[[feeds]]
+url = "https://np-listapi.eastmoney.com/comm/web/getNewsByColumns?client=web&biz=web_news_col&column=350&order=1&needInteractData=0&page_index=1&page_size=100&req_trace=morningmodel&fields=code,showTime,title,mediaName,summary,url&types=1,20"
+feed_type = "eastmoney"
+name = "东方财富 · 国内经济"
+max_articles = 50
+credibility_tier = 4
+readership_tier = 4
+
+[[feeds]]
+url = "https://np-listapi.eastmoney.com/comm/web/getNewsByColumns?client=web&biz=web_news_col&column=355&order=1&needInteractData=0&page_index=1&page_size=100&req_trace=morningmodel&fields=code,showTime,title,mediaName,summary,url&types=1,20"
+feed_type = "eastmoney"
+name = "东方财富 · 产业经济"
+include_title_pattern = "政策|产业|产能|价格|芯片|半导体|存储|算力|能源|电力|汽车|医药|地产|消费|出口|关税|制造|银行|投资|监管"
+max_articles = 50
+credibility_tier = 4
+readership_tier = 4

@@ -1,10 +1,14 @@
 import argparse
 import os
 import re
+import sys
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+
 from better_morning.config import get_secret, load_global_config
-from better_morning.document_generator import DocumentGenerator
+from better_morning.delivery.document_generator import DocumentGenerator
+from better_morning.storage import DIGEST_DIR
 
 
 DEFAULT_ENV_FILE = ".env.local"
@@ -32,7 +36,10 @@ def load_env_file(env_path: Path) -> None:
 
 
 def find_latest_digest(root: Path) -> Path:
-    candidates = sorted(root.glob(DEFAULT_DIGEST_PATTERN))
+    candidates = sorted(
+        [*root.glob(DEFAULT_DIGEST_PATTERN), *(root / DIGEST_DIR).glob(DEFAULT_DIGEST_PATTERN)],
+        key=lambda path: (path.name, path.parent == root / DIGEST_DIR),
+    )
     if not candidates:
         raise FileNotFoundError(
             f"No digest files matched '{DEFAULT_DIGEST_PATTERN}' in {root}"

@@ -1,10 +1,11 @@
 import pytest
+import requests
 from unittest.mock import AsyncMock, MagicMock, patch
 from datetime import datetime, timezone
 
-from better_morning.content_extractor import ContentExtractor
+from better_morning.sources.content_extractor import ContentExtractor
 from better_morning.config import ContentExtractionSettings
-from better_morning.rss_fetcher import Article
+from better_morning.models import Article
 
 
 @pytest.fixture
@@ -22,6 +23,24 @@ def sample_article():
         published_date=datetime(2025, 1, 1, tzinfo=timezone.utc),
         summary="Short summary",
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("encoding", ["utf-8", "gb2312"])
+async def test_html_declared_charset_prevents_chinese_mojibake(extractor, sample_article, encoding):
+    text = "中国人民银行加力实施股票回购政策，支持经济发展。" * 30
+    response = requests.Response()
+    response.status_code = 200
+    response.url = str(sample_article.link)
+    response.headers["Content-Type"] = "text/html"
+    response.encoding = "ISO-8859-1"
+    response._content = f'<html><head><meta charset="{encoding}"></head><body><article><p>{text}</p></article></body></html>'.encode(encoding)
+    monkey_fetch = AsyncMock(return_value=response)
+
+    with patch.object(extractor, "_fetch_with_requests", monkey_fetch):
+        result = await extractor.get_content(sample_article)
+
+    assert text in result[0].content
 
 
 @pytest.mark.asyncio
@@ -78,7 +97,7 @@ async def test_detect_pdf_content(extractor, sample_article):
 
     with patch.object(extractor, "_fetch_with_requests", side_effect=mock_fetch):
         with patch(
-            "better_morning.content_extractor.magic.from_buffer",
+            "better_morning.sources.content_extractor.magic.from_buffer",
             return_value="application/pdf",
         ):
             result = await extractor.get_content(sample_article)
@@ -86,6 +105,40 @@ async def test_detect_pdf_content(extractor, sample_article):
     assert len(result) == 1
     assert result[0].raw_content == b"%PDF-1.4 fake pdf content"
     assert result[0].content_type == "application/pdf"
+
+
+@pytest.mark.asyncio
+async def test_pdf_announcement_text_is_available_for_text_models(extractor, sample_article):
+    from io import BytesIO
+    from pypdf import PdfWriter
+    from pypdf.generic import DictionaryObject, NameObject, DecodedStreamObject
+
+    writer = PdfWriter()
+    page = writer.add_blank_page(width=600, height=800)
+    font = DictionaryObject({NameObject("/Type"): NameObject("/Font"), NameObject("/Subtype"): NameObject("/Type1"), NameObject("/BaseFont"): NameObject("/Helvetica")})
+    page[NameObject("/Resources")] = DictionaryObject({NameObject("/Font"): DictionaryObject({NameObject("/F1"): writer._add_object(font)})})
+    stream = DecodedStreamObject()
+    stream.set_data(b"BT /F1 12 Tf 20 700 Td (ICBC shareholder meeting on November 27) Tj ET")
+    page[NameObject("/Contents")] = writer._add_object(stream)
+    output = BytesIO()
+    writer.write(output)
+    response = MagicMock()
+    response.headers = {"Content-Type": "application/pdf"}
+    response.url = str(sample_article.link)
+    response.content = output.getvalue()
+
+    with patch.object(extractor, "_fetch_with_requests", AsyncMock(return_value=response)):
+        result = await extractor.get_content(sample_article)
+
+    assert "ICBC shareholder meeting on November 27" in result[0].content
+
+
+def test_garbled_chinese_pdf_is_not_passed_off_as_readable_text(extractor):
+    reader = MagicMock()
+    reader.pages = [MagicMock()]
+    reader.pages[0].extract_text.return_value = "࠰ಥʹ׸ʿഐၑהϞࠢʮ̡ʿ࠰ಥᑌΥʹה׸Ϟࠢʮ̡" * 30
+    with patch("better_morning.sources.content_extractor.PdfReader", return_value=reader):
+        assert extractor._extract_from_pdf(b"%PDF", "工商银行股东会通知") is None
 
 
 @pytest.mark.asyncio
@@ -133,7 +186,7 @@ async def test_follow_article_links_when_enabled(extractor, sample_article):
         with patch.object(extractor, "_extract_from_html") as mock_extract:
             mock_extract.side_effect = ["Main article content", "Linked content here"]
             with patch(
-                "better_morning.content_extractor.magic.from_buffer",
+                "better_morning.sources.content_extractor.magic.from_buffer",
                 return_value="text/html",
             ):
                 result = await extractor.get_content(sample_article)
@@ -190,7 +243,7 @@ async def test_merge_linked_content_when_requested(extractor, sample_article):
         with patch.object(extractor, "_extract_from_html") as mock_extract:
             mock_extract.side_effect = ["Main article content", "Linked content here"]
             with patch(
-                "better_morning.content_extractor.magic.from_buffer",
+                "better_morning.sources.content_extractor.magic.from_buffer",
                 return_value="text/html",
             ):
                 result = await extractor.get_content(
@@ -242,7 +295,7 @@ async def test_browser_launch_uses_sandbox_by_default():
     fake_factory.start = AsyncMock(return_value=fake_playwright)
 
     with patch(
-        "better_morning.content_extractor.async_playwright",
+        "better_morning.sources.content_extractor.async_playwright",
         return_value=fake_factory,
     ):
         await extractor.start_browser()
@@ -260,7 +313,7 @@ async def test_browser_launch_can_opt_into_no_sandbox():
     fake_factory.start = AsyncMock(return_value=fake_playwright)
 
     with patch(
-        "better_morning.content_extractor.async_playwright",
+        "better_morning.sources.content_extractor.async_playwright",
         return_value=fake_factory,
     ):
         await extractor.start_browser()
@@ -308,7 +361,7 @@ async def test_requests_fetch_rejects_redirect_to_localhost(extractor, sample_ar
     first_response.headers = {"Location": "http://127.0.0.1:8000/private"}
     first_response.url = str(sample_article.link)
 
-    with patch("better_morning.content_extractor.requests.get", return_value=first_response):
+    with patch("better_morning.sources.content_extractor.requests.get", return_value=first_response):
         response = await extractor._fetch_with_requests(str(sample_article.link))
 
     assert response is None

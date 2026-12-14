@@ -1,0 +1,6 @@
+.venv/
+out/
+.next/
+node_modules/
+
+interfaces.local.json

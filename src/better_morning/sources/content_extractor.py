@@ -1,4 +1,6 @@
 from typing import Optional, List
+from io import BytesIO
+from pypdf import PdfReader
 import trafilatura
 from playwright.async_api import async_playwright, Browser
 import requests
@@ -8,7 +10,7 @@ import re
 import time
 import random
 from urllib.parse import urljoin, urlparse, parse_qs
-from bs4 import BeautifulSoup
+from bs4 import BeautifulSoup, UnicodeDammit
 try:
     import magic
 except ImportError:
@@ -21,9 +23,9 @@ except ImportError:
     magic = _MagicFallback()
 from pydantic import HttpUrl
 
-from .rss_fetcher import Article
-from .config import ContentExtractionSettings
-from .prompt_security import sanitize_untrusted_text
+from better_morning.models import Article
+from better_morning.config import ContentExtractionSettings
+from better_morning.prompt_security import sanitize_untrusted_text
 
 
 class UnsafeFetchUrl(ValueError):
@@ -99,6 +101,31 @@ class ContentExtractor:
             html_content, include_comments=False, include_tables=False
         )
         return text_content.strip() if text_content else None
+
+    def _decode_html_response(self, response: requests.Response) -> str:
+        """Honor HTML charset declarations when HTTP leaves the encoding unspecified."""
+        content_type = response.headers.get("Content-Type", "").lower()
+        declared_encodings = [response.encoding] if "charset=" in content_type and response.encoding else []
+        decoded = UnicodeDammit(
+            response.content, known_definite_encodings=declared_encodings, is_html=True
+        )
+        return decoded.unicode_markup or response.text
+
+    def _extract_from_pdf(self, content: bytes, title: str = "") -> Optional[str]:
+        """Read announcement text so text-only models can summarize official PDFs."""
+        try:
+            reader = PdfReader(BytesIO(content))
+            text = "\n\n".join(page.extract_text() or "" for page in reader.pages)
+            if re.search(r"[\u4e00-\u9fff]", title):
+                letters = sum(char.isalpha() for char in text)
+                chinese = len(re.findall(r"[\u4e00-\u9fff]", text))
+                if letters > 100 and chinese < letters * 0.1:
+                    print(f"Warning: PDF text has unreadable Chinese font encoding: '{title}'")
+                    return None
+            return sanitize_untrusted_text(text) or None
+        except Exception as exc:
+            print(f"Warning: Could not extract PDF text: {exc}")
+            return None
 
     def _detect_mime(self, content: bytes, title: str) -> str:
         try:
@@ -196,7 +223,7 @@ class ContentExtractor:
             # Handle potential meta refresh redirects (e.g., from Google Scholar)
             content_type_header = response.headers.get("Content-Type", "").lower()
             if "text/html" in content_type_header:
-                soup = BeautifulSoup(response.text, "html.parser")
+                soup = BeautifulSoup(self._decode_html_response(response), "html.parser")
                 meta_tag = soup.find("meta", attrs={"http-equiv": "refresh"})
                 if meta_tag and meta_tag.get("content"):
                     content = meta_tag["content"]
@@ -295,11 +322,12 @@ class ContentExtractor:
             if is_pdf:
                 print(f"PDF content confirmed for '{article.title}'.")
                 article.raw_content = response.content
+                article.content = self._extract_from_pdf(response.content, article.title)
                 article.content_type = "application/pdf"
                 # No HTML content to process, so we can return early.
                 return [article]
             else:
-                html_content = response.text
+                html_content = self._decode_html_response(response)
 
         # If requests fails or content is not PDF, fall back to Playwright for HTML
         if html_content is None:
@@ -457,10 +485,11 @@ class ContentExtractor:
                 if is_pdf:
                     print(f"PDF content found at sub-link for '{article.title}'.")
                     linked_article.raw_content = sub_response.content
+                    linked_article.content = self._extract_from_pdf(sub_response.content, article.title)
                     linked_article.content_type = "application/pdf"
                     linked_article.title = f"{article.title} - Linked PDF {i + 1}"
                 else:
-                    sub_html_content = sub_response.text
+                    sub_html_content = self._decode_html_response(sub_response)
                     sub_text_content = self._extract_from_html(sub_html_content)
                     if sub_text_content:
                         linked_article.content = sanitize_untrusted_text(

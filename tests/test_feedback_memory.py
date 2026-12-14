@@ -1,7 +1,7 @@
 from datetime import datetime, timezone
 
-from better_morning.feedback_memory import FeedbackMemory
-from better_morning.rss_fetcher import Article
+from better_morning.memory.feedback_memory import FeedbackMemory
+from better_morning.models import Article
 
 
 def _article(title: str, link: str, summary: str = "summary") -> Article:

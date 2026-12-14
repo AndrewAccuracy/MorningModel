@@ -7,8 +7,8 @@ from math import ceil
 from pathlib import Path
 from typing import Any
 
-from .article_utils import extract_domain, extract_topic_keywords
-from .rss_fetcher import Article
+from better_morning.article_utils import extract_domain, extract_topic_keywords
+from better_morning.models import Article
 
 
 @dataclass

@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
 """Run a command only when the scheduled digest interval is due.
 
-This wrapper makes local scheduling resilient to sleep, shutdown, and missed
-LaunchAgent intervals. launchd can wake this script frequently; the script keeps
-its own last-success timestamp and runs the expensive digest only when due.
+LaunchAgent may wake this script frequently. A failed generation pauses automatic
+attempts until a manual forced run succeeds.
 """
 
 from __future__ import annotations
@@ -12,9 +11,9 @@ import argparse
 import json
 import os
 import subprocess
-import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
+from zoneinfo import ZoneInfo
 from typing import Any
 
 
@@ -56,6 +55,9 @@ def is_due(
     if force:
         return True, "forced run requested"
 
+    if state.get("last_exit_code") not in (None, 0):
+        return False, "previous run failed; automatic runs paused until ./run.sh --force succeeds"
+
     last_success = parse_datetime(state.get("last_success_at"))
     if last_success is None:
         return True, "no previous successful scheduled run"
@@ -76,8 +78,20 @@ def acquire_lock(lock_path: Path, now: datetime, stale_after: timedelta) -> bool
             stat = lock_path.stat()
         except OSError:
             return False
-        lock_age = now - datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc)
-        if lock_age <= stale_after:
+        try:
+            first_line = lock_path.read_text(encoding="utf-8").splitlines()[0]
+        except (OSError, IndexError):
+            first_line = ""
+        if first_line.startswith("pid="):
+            try:
+                owner_pid = int(first_line[4:])
+            except ValueError:
+                owner_pid = None
+            if owner_pid is not None and process_is_running(owner_pid):
+                return False
+        elif now - datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc) <= stale_after:
+            # Older lock files contain only a timestamp and cannot identify
+            # whether their process is still alive.
             return False
         try:
             lock_path.unlink()
@@ -86,14 +100,30 @@ def acquire_lock(lock_path: Path, now: datetime, stale_after: timedelta) -> bool
         return acquire_lock(lock_path, now, stale_after)
 
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        handle.write(now.isoformat())
+        handle.write(f"pid={os.getpid()}\n{now.isoformat()}\n")
+    return True
+
+
+def process_is_running(pid: int) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
     return True
 
 
 def release_lock(lock_path: Path) -> None:
     try:
+        lines = lock_path.read_text(encoding="utf-8").splitlines()
+        first_line = lines[0] if lines else ""
+        if first_line.startswith("pid=") and first_line != f"pid={os.getpid()}":
+            return
         lock_path.unlink()
-    except FileNotFoundError:
+    except OSError:
         pass
 
 
@@ -103,6 +133,7 @@ def main() -> int:
     parser.add_argument("--state-file", type=Path)
     parser.add_argument("--lock-file", type=Path)
     parser.add_argument("--interval-days", type=float, default=5.0)
+    parser.add_argument("--calendar-day", action="store_true")
     parser.add_argument("--force", action="store_true")
     parser.add_argument("command", nargs=argparse.REMAINDER)
     args = parser.parse_args()
@@ -119,6 +150,11 @@ def main() -> int:
     state = load_state(state_file)
     due, reason = is_due(state, now, interval, force=args.force)
 
+    if args.calendar_day and not args.force:
+        zone = ZoneInfo("Asia/Shanghai")
+        last = parse_datetime(state.get("last_success_at"))
+        due = not last or last.astimezone(zone).date() < now.astimezone(zone).date()
+        reason = "new Shanghai publication day" if due else "already delivered today"
     if not due:
         print(f"Scheduled digest skipped: {reason}")
         return 0

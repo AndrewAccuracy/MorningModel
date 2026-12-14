@@ -25,3 +25,15 @@ run-preview.log
 
 # Claude Code internal directory (contains worktrees and local symlinks)
 .claude/
+
+# Generated output and local tool caches
+outputs/
+.DS_Store
+.pytest_cache/
+.ruff_cache/
+
+# Local design studies and private configuration
+.env
+.env.*
+!.env.local.example
+docs/assets/*-study*.html

@@ -6,8 +6,8 @@ import pytest
 
 from better_morning.config import GlobalConfig, LLMSettings
 from better_morning.prompt_security import SECURITY_SYSTEM_PROMPT
-from better_morning.llm_summarizer import LLMSummarizer
-from better_morning.rss_fetcher import Article
+from better_morning.editorial.llm_summarizer import LLMSummarizer
+from better_morning.models import Article
 
 
 def test_truncate_text_to_token_limit():
@@ -56,7 +56,7 @@ async def test_select_articles_for_fetching_with_llm(sample_articles):
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ):
         selected = await summarizer.select_articles_for_fetching(
             sample_articles, collection_prompt="Test prompt"
@@ -91,7 +91,7 @@ async def test_select_articles_for_fetching_uses_custom_prompt_template(
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ) as mocked_completion:
         await summarizer.select_articles_for_fetching(
             sample_articles,
@@ -118,7 +118,7 @@ async def test_select_articles_fallback_on_error(sample_articles):
     summarizer = LLMSummarizer(settings, global_config)
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion",
+        "better_morning.editorial.llm_summarizer.litellm.acompletion",
         side_effect=Exception("API error"),
     ):
         selected = await summarizer.select_articles_for_fetching(sample_articles)
@@ -413,12 +413,12 @@ def test_editorial_mix_excludes_paywall_register_pages():
         feed_name="CNBC Finance",
     )
 
-    mix = summarizer._build_editorial_mix([paywalled, usable])
+    mix = summarizer.selector.build_editorial_mix([paywalled, usable])
 
     assert [article.id for article in mix] == ["usable"]
 
 
-def test_editorial_mix_deduplicates_same_model_story_across_sources():
+def test_legacy_mix_keeps_ambiguous_model_titles_for_event_review():
     settings = LLMSettings(
         light_model="openai/gpt-4o-mini",
         n_most_important_news=3,
@@ -472,11 +472,13 @@ def test_editorial_mix_deduplicates_same_model_story_across_sources():
         feed_name="OpenAI News",
     )
 
-    mix = summarizer._build_editorial_mix([latent, techcrunch, separate])
+    mix = summarizer.selector.build_editorial_mix([latent, techcrunch, separate])
     mix_ids = [article.id for article in mix]
 
     assert "separate" in mix_ids
-    assert len({"latent-opus", "tc-opus"} & set(mix_ids)) == 1
+    # Company/model identity alone cannot establish a duplicate. The event editor
+    # groups the actual dated releases with a separate merge review.
+    assert {"latent-opus", "tc-opus"} <= set(mix_ids)
 
 
 def test_editorial_mix_refills_with_related_but_distinct_macro_stories():
@@ -530,13 +532,12 @@ def test_editorial_mix_refills_with_related_but_distinct_macro_stories():
         feed_name="Wall Street Journal Markets",
     )
 
-    mix = summarizer._build_editorial_mix([fed_rates, energy_inflation, ai_costs])
+    mix = summarizer.selector.build_editorial_mix([fed_rates, energy_inflation, ai_costs])
 
-    assert [article.id for article in mix] == [
-        "fed-rates",
-        "ai-costs",
-        "energy-inflation",
-    ]
+    # Related macro themes remain distinct; no topic-overlap deferral is needed.
+    assert {article.id for article in mix} == {
+        "fed-rates", "ai-costs", "energy-inflation",
+    }
 
 
 def test_editorial_mix_excludes_security_verification_pages():
@@ -576,7 +577,7 @@ def test_editorial_mix_excludes_security_verification_pages():
         feed_name="OpenAI News",
     )
 
-    mix = summarizer._build_editorial_mix([blocked, usable])
+    mix = summarizer.selector.build_editorial_mix([blocked, usable])
 
     assert [article.id for article in mix] == ["usable"]
 
@@ -606,7 +607,7 @@ async def test_summarize_text_article():
     mock_response.choices = [MagicMock(message=MagicMock(content="Summarized content"))]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ):
         result = await summarizer.summarize_text(article)
 
@@ -640,11 +641,157 @@ async def test_summarize_pdf_article():
     mock_response.choices = [MagicMock(message=MagicMock(content="PDF summary"))]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ):
         result = await summarizer.summarize_text(article)
 
     assert "PDF summary" in result.summary
+
+
+@pytest.mark.asyncio
+async def test_pdf_with_extracted_text_uses_text_model_request():
+    summarizer = LLMSummarizer(
+        LLMSettings(light_model="deepseek/deepseek-chat", api_key="test-key"),
+        GlobalConfig(),
+    )
+    article = Article(
+        id="icbc-meeting", title="工商银行股东会通知",
+        link="https://example.com/meeting.pdf",
+        published_date=datetime(2026, 11, 9, tzinfo=timezone.utc),
+        raw_content=b"%PDF-1.4", content_type="application/pdf",
+        content="股东会定于2026年11月27日召开，审议董事选举议案。",
+    )
+    response = MagicMock()
+    response.choices = [MagicMock(message=MagicMock(content="会议通知摘要"))]
+    with patch("better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=response) as completion:
+        result = await summarizer.summarize_text(article)
+
+    request_content = completion.call_args.kwargs["messages"][-1]["content"]
+    assert isinstance(request_content, str)
+    assert "11月27日" in request_content
+    assert "会议通知摘要" in result.summary
+
+
+def test_chinese_market_review_receives_impact_priority():
+    from better_morning.article_utils import impact_keyword_score
+
+    assert impact_keyword_score("A股三大指数收涨，创业板回升，成交额放大", None) > impact_keyword_score("某地企业举办宣传活动", None)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("third_link", ["https://source3.example/news", "https://unverified.example/news"])
+@pytest.mark.parametrize("duplicate_draft", [False, True])
+async def test_collection_fills_short_output_from_verified_candidates(monkeypatch, third_link, duplicate_draft):
+    settings = LLMSettings(n_most_important_news=3, fill_to_target=True, api_key="test-key")
+    summarizer = LLMSummarizer(settings, GlobalConfig())
+    articles = [Article(
+        id=str(i), title=f"Policy {i}", link=f"https://source{i}.example/news",
+        published_date=datetime(2026, 11, 10, tzinfo=timezone.utc),
+        content=f"Verified policy details {i}", summary=f"Source-backed summary {i}",
+    ) for i in range(1, 4)]
+    monkeypatch.setattr(summarizer, "summarize_text", AsyncMock(side_effect=lambda article: article))
+    monkeypatch.setattr(summarizer.selector, "build_editorial_mix", lambda items: items)
+    two_items = "1. Policy one ([Source](https://source1.example/news))\n\n2. Policy two ([Source](https://source2.example/news))"
+    three_items = two_items + f"\n\n3. Policy three ([Source]({third_link}))"
+    draft = two_items + ("\n\n3. More details ([Source](https://source1.example/news))" if duplicate_draft else "")
+    complete = AsyncMock(side_effect=[draft, three_items])
+    monkeypatch.setattr(summarizer, "_summarize_text_content", complete)
+
+    result, _ = await summarizer.summarize_articles_collection(articles)
+
+    if third_link == "https://source3.example/news":
+        assert result == three_items
+    else:
+        assert "https://unverified.example/news" not in result
+        assert "https://source3.example/news" in result
+        assert result.count("\n\n3. ") == 1
+    assert complete.await_count == 2
+    assert "https://source3.example/news" in complete.call_args.kwargs["prompt"]
+
+
+@pytest.mark.asyncio
+async def test_candidate_budget_can_be_increased_for_one_collection(monkeypatch):
+    from better_morning.memory.search_memory import ScopePlan
+    settings = LLMSettings(n_most_important_news=2, candidate_multiplier=5, api_key="test-key")
+    summarizer = LLMSummarizer(settings, GlobalConfig())
+    articles = [Article(
+        id=str(i), title=f"Unique policy {i}", link=f"https://source{i}.example/news",
+        published_date=datetime(2026, 11, 10, tzinfo=timezone.utc),
+    ) for i in range(1, 3)]
+    memory = MagicMock()
+    memory.plan_scope.return_value = ScopePlan(articles, 2, [])
+    monkeypatch.setattr(summarizer.selector, "prepare_candidates", lambda *args: articles)
+
+    await summarizer.select_articles_for_fetching(articles, search_memory=memory)
+
+    memory.plan_scope.assert_called_once_with(articles, 10)
+
+
+def test_same_day_ashare_closing_reviews_do_not_fill_multiple_slots():
+    summarizer = LLMSummarizer(LLMSettings(n_most_important_news=15), GlobalConfig())
+    titles = [
+        "A股三大指数收涨 创业板指涨超3%",
+        "A股收评：超3500只个股飘红",
+        "【博时市场点评11月11日】指数震荡收涨，通信、电子反弹",
+        "北向资金成交额与净流入数据更新",
+    ]
+    articles = [Article(
+        id=str(i), title=title, link=f"https://source{i}.example/news",
+        published_date=datetime(2026, 11, 11, 8, tzinfo=timezone.utc),
+        content=f"Verified market facts for {title}", summary=f"Details for {title}",
+    ) for i, title in enumerate(titles)]
+
+    selected = summarizer.selector.build_editorial_mix(articles)
+
+    assert len(selected) == 2
+    assert articles[-1] in selected
+
+
+@pytest.mark.asyncio
+async def test_text_only_model_does_not_count_unreadable_pdf_as_news(monkeypatch):
+    summarizer = LLMSummarizer(
+        LLMSettings(light_model="deepseek/deepseek-chat", api_key="test-key"), GlobalConfig(),
+    )
+    article = Article(
+        id="unreadable", title="工商银行公告", link="https://example.com/unreadable.pdf",
+        published_date=datetime(2026, 11, 11, tzinfo=timezone.utc),
+        raw_content=b"%PDF-1.4", content_type="application/pdf",
+    )
+    completion = AsyncMock()
+    monkeypatch.setattr("better_morning.editorial.llm_summarizer.litellm.acompletion", completion)
+
+    result = await summarizer.summarize_text(article)
+
+    assert result.summary.startswith("[Error:")
+    completion.assert_not_called()
+
+
+def test_fill_target_relaxes_source_cap_without_repeating_events():
+    summarizer = LLMSummarizer(
+        LLMSettings(n_most_important_news=15, fill_to_target=True), GlobalConfig(),
+    )
+    articles = [Article(
+        id=str(i), title=f"独立行业政策事项{i}",
+        link=f"https://source{0 if i < 12 else 1 + (i - 12) // 2}.example/{i}",
+        published_date=datetime(2026, 11, 11, tzinfo=timezone.utc),
+        content=f"原文独立事实{i}", summary=f"行业具体措施{i}",
+    ) for i in range(18)]
+
+    assert len(summarizer.selector.build_editorial_mix(articles)) >= 15
+
+
+def test_fill_target_keeps_distinct_reserves_for_final_event_merging(monkeypatch):
+    summarizer = LLMSummarizer(
+        LLMSettings(n_most_important_news=15, fill_to_target=True), GlobalConfig(),
+    )
+    articles = [Article(
+        id=str(i), title=f"独立行业政策事项{i}", link=f"https://source{i}.example/{i}",
+        published_date=datetime(2026, 11, 11, tzinfo=timezone.utc),
+        content=f"原文独立事实{i}", summary=f"行业具体措施{i}",
+    ) for i in range(18)]
+    monkeypatch.setattr(summarizer.selector, "_article_cluster_matches", lambda article, existing: int(article.id) >= 15)
+
+    assert len(summarizer.selector.build_editorial_mix(articles)) == 18
 
 
 @pytest.mark.asyncio
@@ -691,7 +838,7 @@ async def test_summarize_articles_collection():
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion",
+        "better_morning.editorial.llm_summarizer.litellm.acompletion",
         side_effect=[
             mock_summary_response,
             mock_summary_response,
@@ -750,7 +897,7 @@ async def test_summarize_articles_collection_uses_custom_prompt_template():
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion",
+        "better_morning.editorial.llm_summarizer.litellm.acompletion",
         side_effect=[
             mock_summary_response,
             mock_summary_response,
@@ -839,7 +986,7 @@ async def test_filter_article_include_true():
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ):
         include = await summarizer.filter_article(
             article, filter_query="Include this", model_name="openai/gpt-4o"
@@ -874,7 +1021,7 @@ async def test_filter_article_retry_and_fallback_to_json_extract():
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion",
+        "better_morning.editorial.llm_summarizer.litellm.acompletion",
         side_effect=[first_response, second_response],
     ):
         include = await summarizer.filter_article(
@@ -908,7 +1055,7 @@ async def test_filter_article_invalid_response_excludes():
     second_response.choices = [MagicMock(message=MagicMock(content="Still not JSON"))]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion",
+        "better_morning.editorial.llm_summarizer.litellm.acompletion",
         side_effect=[first_response, second_response],
     ):
         include = await summarizer.filter_article(
@@ -942,7 +1089,7 @@ async def test_filter_article_with_pdf_content_uses_llm_response():
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ):
         include = await summarizer.filter_article(
             article, filter_query="Include pdf", model_name="openai/gpt-4o"
@@ -967,7 +1114,7 @@ async def test_filter_article_empty_query_skips_llm():
         published_date=datetime(2025, 1, 1, tzinfo=timezone.utc),
     )
 
-    with patch("better_morning.llm_summarizer.litellm.acompletion") as mock_llm:
+    with patch("better_morning.editorial.llm_summarizer.litellm.acompletion") as mock_llm:
         include = await summarizer.filter_article(article, filter_query="")
 
     assert include is True
@@ -998,7 +1145,7 @@ async def test_filter_article_uses_custom_prompt_template():
     ]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ) as mocked_completion:
         include = await summarizer.filter_article(article, filter_query="Include this")
 
@@ -1027,7 +1174,7 @@ async def test_filter_article_excludes_prompt_injection_without_llm():
         ),
     )
 
-    with patch("better_morning.llm_summarizer.litellm.acompletion") as mock_llm:
+    with patch("better_morning.editorial.llm_summarizer.litellm.acompletion") as mock_llm:
         include = await summarizer.filter_article(article, filter_query="Include this")
 
     assert include is False
@@ -1049,7 +1196,7 @@ async def test_summarize_text_excludes_prompt_injection_without_llm():
         feed_name="Suspicious Feed",
     )
 
-    with patch("better_morning.llm_summarizer.litellm.acompletion") as mock_llm:
+    with patch("better_morning.editorial.llm_summarizer.litellm.acompletion") as mock_llm:
         result = await summarizer.summarize_text(article)
 
     assert "excluded by prompt-injection safety checks" in result.summary
@@ -1079,7 +1226,7 @@ async def test_summarize_text_wraps_untrusted_content():
     mock_response.choices = [MagicMock(message=MagicMock(content="Safe summary"))]
 
     with patch(
-        "better_morning.llm_summarizer.litellm.acompletion", return_value=mock_response
+        "better_morning.editorial.llm_summarizer.litellm.acompletion", return_value=mock_response
     ) as mocked_completion:
         await summarizer.summarize_text(article)
 

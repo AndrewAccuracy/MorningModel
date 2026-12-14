@@ -1,31 +1,31 @@
 import asyncio
+import time
 from typing import Optional, List
 import litellm
+from litellm.utils import supports_pdf_input
 import datetime
 import base64
 import json
 import re
+from zoneinfo import ZoneInfo
 
-from .config import LLMSettings, GlobalConfig, get_secret
-from .prompt_security import (
+from better_morning.config import LLMSettings, GlobalConfig, get_secret
+from better_morning.prompt_security import (
     assess_prompt_injection,
     sanitize_untrusted_text,
     secure_messages,
     validate_model_text_output,
     wrap_untrusted,
 )
-from .rss_fetcher import Article
-from .article_utils import (
-    estimate_article_quality_signals,
-    extract_domain,
-    extract_story_fingerprint,
-    extract_topic_keywords,
-    impact_keyword_score,
-    infer_source_scores,
-    title_similarity,
+from better_morning.models import Article
+from better_morning.memory.search_memory import SearchMemory
+from better_morning.memory.feedback_memory import FeedbackMemory
+from .article_selection import ArticleSelector
+from .prompts import (
+    DEFAULT_ARTICLE_SELECTION_PROMPT_TEMPLATE,
+    DEFAULT_COLLECTION_SUMMARY_PROMPT_TEMPLATE,
+    DEFAULT_FILTER_PROMPT_TEMPLATE,
 )
-from .search_memory import SearchMemory
-from .feedback_memory import FeedbackMemory
 
 
 # Rough estimate: 1 token = 4 characters (common for English text)
@@ -40,78 +40,6 @@ MAX_PDF_BYTES = 290000
 # This accounts for the fixed prompt text that wraps the article summaries
 COLLECTION_PROMPT_OVERHEAD_CHARS = 500
 
-PAYWALL_CONTENT_MARKERS = (
-    "almost there... register to read",
-    "almost there ... register to read",
-    "register to read",
-    "member-only story",
-    "member only story",
-    "subscribe to read",
-    "sign in to continue",
-    "log in to continue",
-    "create an account to continue",
-    "complete digital access",
-    "explore more offers",
-    "terms & conditions apply",
-    "performing security verification",
-    "this website uses a security service",
-    "checking if the site connection is secure",
-    "verify you are human",
-    "verify you are not a bot",
-    "enable javascript and cookies to continue",
-)
-
-DEFAULT_ARTICLE_SELECTION_PROMPT_TEMPLATE = """From the following list of articles, select the top {num_to_select} most relevant and important ones according to the impact they have in the world.
-Aim to return close to {num_to_select} articles when enough recent, distinct, source-backed candidates exist. Return fewer only when the remaining candidates are weak, duplicate, stale, unverifiable, paywalled, login-gated, anti-bot, or thin-summary items.
-Provide your answer as a JSON object with a single key "selected_indices" containing a list of the chosen article numbers (e.g., [1, 5, 10]).
-The selected articles will be included in a news digest summary that responds to this description: "{collection_prompt}"
-
-{repeated_news_instruction}
-----------------
-Previous digests:
-{context_section}
-
-----------------
-Articles:
-{articles_str}
-"""
-
-DEFAULT_COLLECTION_SUMMARY_PROMPT_TEMPLATE = """Here are a few digests of previous news and some articles summarized. You should select the most important stories presented in the summarized articles below, avoiding previously covered stories.
-
-Consider that today is {today}.
-
-1. Identify up to {n_most_important_news} important stories, aiming to get close to that number when enough recent, distinct, source-backed stories are available. Return fewer only when the remaining material is weak, duplicate, stale, unverifiable, or gated.
-2. Considering that the same story may be repeated in multitiple articles from different perspectives and with different details, write a cohesive and concise summary of those top stories.
-3. The final summary must be in {output_language}.
-4. **Crucially, for every piece of information you include, you MUST cite the source using a Markdown link like this: ([feed name](Link)).**
-5. The final summary MUST be of {target_word_count} words.
-6. Answer with only the final summary, without introductions nor conclusions.
-7. {repeated_news_instruction}
-8. Note that previous digest may had this section empy. Moreover, the importance of the news must be evaluated based on this same section of the previous digests, not based on the other sections.
-9. Use only facts present in the article summaries below; do not infer dates, model names, prices, benchmarks, policy details, or market numbers from outside knowledge.
-
-{user_guideline}
-
-Previous digests:
-{context_section}
-
-----------------
-Article summaries:
-
-{concatenated_summaries}
-"""
-
-DEFAULT_FILTER_PROMPT_TEMPLATE = """You are a strict boolean filter.
-Return ONLY valid JSON with a single key 'include' and a boolean value.
-No extra text.
-
-Filter query: {filter_query}
-
-Title: {title}
-Link: {link}
-Content:
-{content}
-"""
 
 # Allow automatic dropping of unsupported parameters (e.g. thinking tokens and similar)
 litellm.drop_params = True
@@ -120,6 +48,7 @@ litellm.drop_params = True
 class LLMSummarizer:
     def __init__(self, settings: LLMSettings, global_config: GlobalConfig):
         self.settings = settings
+        self.selector = ArticleSelector(settings)
         self.global_config = global_config
         # Ensure the API key is loaded from the environment if not already set
         if not self.settings.api_key:
@@ -147,7 +76,7 @@ class LLMSummarizer:
         if not articles:
             return []
 
-        articles = self._prepare_candidate_articles(
+        articles = self.selector.prepare_candidates(
             articles,
             search_memory,
             feedback_memory,
@@ -157,7 +86,7 @@ class LLMSummarizer:
             return []
 
         scope_plan = None
-        base_selection_count = 3 * self.settings.n_most_important_news
+        base_selection_count = self.settings.candidate_multiplier * self.settings.n_most_important_news
         if search_memory is not None:
             scope_plan = search_memory.plan_scope(articles, base_selection_count)
             articles = scope_plan.curated_articles
@@ -191,7 +120,7 @@ class LLMSummarizer:
                 if article.summary
                 else ""
             )
-            credibility, readership = self._source_scores(article)
+            credibility, readership = self.selector.source_scores(article)
             article_lines.append(
                 f"{i + 1}. {title_text} ({article.published_date}, credibility={credibility}/5, reach={readership}/5){summary_text[:120]}"
             )
@@ -204,20 +133,6 @@ class LLMSummarizer:
         context_section = ""
         if previous_digests_context:
             context_section = f"{previous_digests_context}\n\n"
-
-        prompt = f"""From the following list of articles, select the top {num_to_select} most relevant and important ones according to the impact they have in the world.
-Provide your answer as a JSON object with a single key "selected_indices" containing a list of the chosen article numbers (e.g., [1, 5, 10]).
-The selected articles will be included in a news digest summary that responds to this description: "{collection_prompt or "A general news digest."}"
-
-{"IMPORTANT: Avoid repeating news that was already covered in the previous digests below. Focus on new developments and different stories. If there are no truly new stories, it is better to say so rather than repeat old news." if previous_digests_context else ""}"
-----------------
-Previous digests:
-{context_section}
-
-----------------
-Articles:
-{articles_str}
-"""
 
         repeated_news_instruction = (
             "IMPORTANT: Avoid repeating news that was already covered in the previous digests below. Focus on new developments and different stories. If there are no truly new stories, it is better to say so rather than repeat old news."
@@ -287,296 +202,6 @@ Articles:
             )
             return articles[:num_to_select]
 
-    def _source_scores(self, article: Article) -> tuple[int, int]:
-        domain = extract_domain(str(article.link))
-        credibility_override = getattr(article, "credibility_tier", None)
-        readership_override = getattr(article, "readership_tier", None)
-        return infer_source_scores(
-            domain=domain,
-            feed_name=article.feed_name,
-            credibility_override=credibility_override,
-            readership_override=readership_override,
-        )
-
-    def _coverage_cluster_size(
-        self,
-        article: Article,
-        peer_articles: Optional[List[Article]] = None,
-    ) -> int:
-        if not peer_articles:
-            return 1
-        article_topics = set(extract_topic_keywords(article.title, article.summary))
-        article_domain = extract_domain(str(article.link))
-        cluster_domains = {article_domain}
-        cluster_size = 1
-        for peer in peer_articles:
-            if peer.id == article.id:
-                continue
-            similarity = title_similarity(article.title, peer.title)
-            peer_topics = set(extract_topic_keywords(peer.title, peer.summary))
-            topic_overlap = len(article_topics & peer_topics)
-            if similarity >= 0.42 or topic_overlap >= 2:
-                cluster_size += 1
-                cluster_domains.add(extract_domain(str(peer.link)))
-        # Cross-source resonance matters more than many copies from one place.
-        return min(cluster_size + max(0, len(cluster_domains) - 1), 6)
-
-    def _article_priority_score(
-        self,
-        article: Article,
-        search_memory: Optional[SearchMemory] = None,
-        peer_articles: Optional[List[Article]] = None,
-        feedback_memory: Optional[FeedbackMemory] = None,
-    ) -> float:
-        credibility, readership = self._source_scores(article)
-        speculative, low_signal = estimate_article_quality_signals(
-            article.title, article.summary
-        )
-
-        recency_score = 0.0
-        if article.published_date:
-            try:
-                hours_old = max(
-                    0.0,
-                    (
-                        datetime.datetime.now(datetime.timezone.utc)
-                        - article.published_date.astimezone(datetime.timezone.utc)
-                    ).total_seconds()
-                    / 3600,
-                )
-                # A softer decay works better for a weekly editorial lens than a daily sprint.
-                recency_score = max(0.0, 2.0 - min(hours_old / 72, 2.0))
-            except Exception:
-                recency_score = 0.0
-
-        summary_len = len((article.summary or "").split())
-        information_density = min(summary_len / 80, 1.5)
-        impact_score = impact_keyword_score(article.title, article.summary)
-        coverage_cluster_size = self._coverage_cluster_size(article, peer_articles)
-        coverage_score = min(3.0, max(0, coverage_cluster_size - 1) * 0.75)
-
-        score = (
-            credibility * 3.0
-            + readership * 2.0
-            + recency_score
-            + information_density
-            + impact_score
-            + coverage_score
-        )
-        if speculative:
-            score -= 2.0
-        if low_signal:
-            score -= 4.0
-        if search_memory is not None:
-            score += search_memory.article_memory_score(article)
-        if feedback_memory is not None:
-            score += feedback_memory.article_feedback_score(article)
-        return score
-
-    def _prepare_candidate_articles(
-        self,
-        articles: List[Article],
-        search_memory: Optional[SearchMemory] = None,
-        feedback_memory: Optional[FeedbackMemory] = None,
-    ) -> List[Article]:
-        ranked = []
-        for article in articles:
-            if feedback_memory is not None and feedback_memory.article_is_blocked(article):
-                print(f"Skipping blocked candidate via feedback memory: '{article.title}'")
-                continue
-            credibility, readership = self._source_scores(article)
-            speculative, low_signal = estimate_article_quality_signals(
-                article.title, article.summary
-            )
-
-            # Hard gate obviously weak candidates before they reach the expensive LLM step.
-            if low_signal and credibility <= 2:
-                print(f"Skipping low-signal candidate: '{article.title}'")
-                continue
-            if speculative and credibility <= 2 and readership <= 1:
-                print(f"Skipping low-trust speculative candidate: '{article.title}'")
-                continue
-
-            ranked.append(
-                (
-                    self._article_priority_score(
-                        article,
-                        search_memory,
-                        peer_articles=articles,
-                        feedback_memory=feedback_memory,
-                    ),
-                    article,
-                )
-            )
-
-        ranked.sort(
-            key=lambda item: (item[0], item[1].published_date),
-            reverse=True,
-        )
-
-        deduped: List[Article] = []
-        for _, article in ranked:
-            if any(
-                title_similarity(article.title, existing.title) >= 0.72
-                for existing in deduped
-            ):
-                print(f"Deduplicating repeated story candidate: '{article.title}'")
-                continue
-            deduped.append(article)
-
-        return deduped
-
-    def _article_cluster_matches(
-        self,
-        article: Article,
-        existing: Article,
-    ) -> bool:
-        article_fingerprint = extract_story_fingerprint(article.title, article.summary)
-        existing_fingerprint = extract_story_fingerprint(existing.title, existing.summary)
-        if article_fingerprint and article_fingerprint == existing_fingerprint:
-            return True
-
-        similarity = title_similarity(article.title, existing.title)
-        if similarity >= 0.42:
-            return True
-
-        article_topics = set(extract_topic_keywords(article.title, article.summary))
-        existing_topics = set(extract_topic_keywords(existing.title, existing.summary))
-        topic_overlap = len(article_topics & existing_topics)
-        if topic_overlap >= 2:
-            return True
-
-        return False
-
-    def _article_is_strong_duplicate(
-        self,
-        article: Article,
-        existing: Article,
-    ) -> bool:
-        article_fingerprint = extract_story_fingerprint(article.title, article.summary)
-        existing_fingerprint = extract_story_fingerprint(existing.title, existing.summary)
-        if article_fingerprint and article_fingerprint == existing_fingerprint:
-            return True
-
-        return title_similarity(article.title, existing.title) >= 0.42
-
-    def _build_editorial_mix(
-        self,
-        articles: List[Article],
-    ) -> List[Article]:
-        articles = [
-            article for article in articles if self._has_usable_source_content(article)
-        ]
-
-        ranked = sorted(
-            articles,
-            key=lambda article: self._article_priority_score(
-                article,
-                peer_articles=articles,
-            ),
-            reverse=True,
-        )
-
-        distinct_sources = {
-            extract_domain(str(article.link))
-            for article in ranked
-        }
-        source_cap = 2
-        cluster_cap = 1
-        target_count = min(
-            len(ranked),
-            max(self.settings.n_most_important_news + 3, self.settings.n_most_important_news * 2),
-        )
-        source_cap = max(
-            source_cap,
-            (target_count + max(1, len(distinct_sources)) - 1)
-            // max(1, len(distinct_sources)),
-        )
-
-        selected: List[Article] = []
-        deferred: List[Article] = []
-        source_counts: dict[str, int] = {}
-        cluster_counts: List[int] = []
-
-        for article in ranked:
-            source_key = extract_domain(str(article.link))
-            if source_counts.get(source_key, 0) >= source_cap:
-                deferred.append(article)
-                continue
-
-            matched_cluster = None
-            for idx, existing in enumerate(selected):
-                if self._article_cluster_matches(article, existing):
-                    matched_cluster = idx
-                    break
-
-            if matched_cluster is not None and cluster_counts[matched_cluster] >= cluster_cap:
-                deferred.append(article)
-                continue
-
-            selected.append(article)
-            source_counts[source_key] = source_counts.get(source_key, 0) + 1
-            if matched_cluster is None:
-                cluster_counts.append(1)
-            else:
-                cluster_counts[matched_cluster] += 1
-
-            if len(selected) >= target_count:
-                break
-
-        refill_target = min(target_count, max(self.settings.n_most_important_news, len(selected)))
-        for article in deferred:
-            if len(selected) >= refill_target:
-                break
-            source_key = extract_domain(str(article.link))
-            if source_counts.get(source_key, 0) >= source_cap:
-                continue
-            if any(self._article_cluster_matches(article, existing) for existing in selected):
-                continue
-            selected.append(article)
-            source_counts[source_key] = source_counts.get(source_key, 0) + 1
-
-        for article in deferred:
-            if len(selected) >= refill_target:
-                break
-            if article in selected:
-                continue
-            source_key = extract_domain(str(article.link))
-            if source_counts.get(source_key, 0) >= source_cap:
-                continue
-            if any(
-                self._article_is_strong_duplicate(article, existing)
-                for existing in selected
-            ):
-                continue
-            selected.append(article)
-            source_counts[source_key] = source_counts.get(source_key, 0) + 1
-
-        return selected
-
-    def _has_usable_source_content(self, article: Article) -> bool:
-        content = (article.content or "").lower()
-        if not content:
-            return True
-        if any(marker in content for marker in PAYWALL_CONTENT_MARKERS):
-            print(
-                f"Skipping article with unusable paywall/register content: '{article.title}'"
-            )
-            return False
-        words = re.findall(r"[a-zA-Z\u4e00-\u9fff]+", content)
-        if len(words) < 40 and (article.summary or "").strip() == (article.content or "").strip():
-            print(
-                f"Skipping article with only a short RSS-summary fallback: '{article.title}'"
-            )
-            return False
-        return True
-
-    def _get_masked_api_key(self) -> str:
-        """Returns a masked version of the API key for debugging."""
-        if self.settings.api_key:
-            return f"{self.settings.api_key[:4]}...{self.settings.api_key[-4:]}"
-        return "None"
-
     def _render_prompt_template(
         self,
         template: str,
@@ -635,7 +260,7 @@ Articles:
         messages = []
         use_pdf = False
 
-        if article.content_type == "application/pdf" and article.raw_content:
+        if article.content_type == "application/pdf" and article.raw_content and not article.content:
             # Check PDF size before processing
             pdf_size_bytes = len(article.raw_content)
 
@@ -666,6 +291,9 @@ Articles:
                 use_pdf = True
 
         if use_pdf:
+            if not supports_pdf_input(self.settings.light_model):
+                article.summary = "[Error: PDF has no readable text and the configured model cannot read PDF files.]"
+                return article
             # Multimodal message for models that support it (like GPT-4o)
             print(f"Preparing multimodal summary request for PDF: {article.title}")
 
@@ -730,7 +358,7 @@ Articles:
                 raise ValueError("Message list for LLM completion is empty.")
 
             print(
-                f"Summarizing '{article.title}' with model '{self.settings.light_model}'. API Key: {self._get_masked_api_key()}"
+                f"Summarizing '{article.title}' with model '{self.settings.light_model}'."
             )
             # Prepare completion parameters
             completion_params = {
@@ -774,12 +402,18 @@ Articles:
         model_name: str,
         title: str = "Untitled",
         timeout=120,
+        max_tokens: Optional[int] = None,
+        response_format: Optional[dict] = None,
+        diagnostics: Optional[dict] = None,
     ) -> str:
         """Helper to summarize raw text content using the configured LLM."""
         truncated_prompt, _ = self._truncate_text_to_token_limit(
             prompt, self.global_config.token_size_threshold
         )
         messages = secure_messages(truncated_prompt)
+        diagnostic = diagnostics if diagnostics is not None else {}
+        diagnostic.update(model=model_name, max_tokens=max_tokens)
+        started = time.monotonic()
 
         try:
             # Prepare completion parameters
@@ -790,6 +424,10 @@ Articles:
                 "api_key": self.settings.api_key,
                 "timeout": timeout,  # Add a 2-minute timeout
             }
+            if max_tokens is not None:
+                completion_params["max_tokens"] = max_tokens
+            if response_format is not None:
+                completion_params["response_format"] = response_format
 
             # Add thinking effort based on which model is being used
             if (
@@ -820,10 +458,56 @@ Articles:
                     )
 
             response = await litellm.acompletion(**completion_params)
-            return validate_model_text_output(response.choices[0].message.content or "")
+            choice = response.choices[0]
+            content = choice.message.content or ""
+            diagnostic.update(finish_reason=choice.finish_reason, response_id=response.id,
+                              content_chars=len(content))
+            usage = getattr(response, "usage", None)
+            for field in ("prompt_tokens", "completion_tokens", "total_tokens"):
+                value = getattr(usage, field, None)
+                if isinstance(value, int):
+                    diagnostic[field] = value
+            details = getattr(usage, "completion_tokens_details", None)
+            reasoning_tokens = getattr(details, "reasoning_tokens", None)
+            if isinstance(reasoning_tokens, int):
+                diagnostic["reasoning_tokens"] = reasoning_tokens
+            hidden = getattr(response, "_hidden_params", {}) or {}
+            headers = hidden.get("additional_headers", {}) or {}
+            for key in ("x-request-id", "x-ds-request-id", "request-id"):
+                if isinstance(headers.get(key), str):
+                    diagnostic["request_id"] = headers[key]
+                    break
+            if choice.finish_reason == "length":
+                diagnostic["cause"] = "output_limit"
+            elif choice.finish_reason == "content_filter":
+                diagnostic["cause"] = "content_filter"
+            elif not content.strip():
+                diagnostic["cause"] = "empty_response_unknown"
+            else:
+                diagnostic["cause"] = "response_received"
+            return validate_model_text_output(content)
         except Exception as e:
-            print(f"Error summarizing text content '{title}' with LLM: {e}")
+            status = getattr(e, "status_code", None)
+            diagnostic.update(error_type=type(e).__name__)
+            if isinstance(status, int):
+                diagnostic["http_status"] = status
+            diagnostic["cause"] = (
+                "insufficient_balance" if "insufficient_balance" in str(e).lower() or "insufficient balance" in str(e).lower() else
+                "provider_server_error" if isinstance(status, int) and status >= 500 else
+                "rate_limit" if status == 429 else
+                "timeout" if isinstance(e, TimeoutError) or "timeout" in type(e).__name__.lower() else
+                "request_error"
+            )
+            request_id = getattr(e, "request_id", None)
+            if isinstance(request_id, str):
+                diagnostic["request_id"] = request_id
+            print(f"Error summarizing text content '{title}' with LLM: "
+                  f"{json.dumps(diagnostic, ensure_ascii=False)}")
+            if "insufficient_balance" in str(e).lower() or "insufficient balance" in str(e).lower():
+                raise RuntimeError("LLM provider reports insufficient balance") from e
             return f"[Error: Could not summarize text content '{title}']"
+        finally:
+            diagnostic["elapsed_seconds"] = round(time.monotonic() - started, 3)
 
     async def summarize_articles_collection(
         self,
@@ -851,7 +535,7 @@ Articles:
         if not effectively_summarized_articles:
             return "No articles with valid summaries.", []
 
-        editorial_mix = self._build_editorial_mix(effectively_summarized_articles)
+        editorial_mix = self.selector.build_editorial_mix(effectively_summarized_articles)
         if len(editorial_mix) != len(effectively_summarized_articles):
             print(
                 f"Editorial mix reduced collection prompt candidates from {len(effectively_summarized_articles)} to {len(editorial_mix)}."
@@ -874,6 +558,7 @@ Articles:
             article_summary = (
                 f"Title: {wrap_untrusted('article title', art.title, max_chars=300)}\n"
                 f"Link: {art.link}\n"
+                f"Published: {art.published_date.isoformat()}\n"
                 f"Summary: {wrap_untrusted('article summary', art.summary, max_chars=3000)}"
             )
 
@@ -931,22 +616,6 @@ Articles:
         context_section = ""
         if previous_digests_context:
             context_section = f"{previous_digests_context}\n\n"
-
-        collection_summary_prompt = (
-            f"Here are a few digests of previous news and some articles summarized. You should select the most important stories presented in the summarized articles below, avoiding previously covered stories.\n\n"
-            f"Consider that today is {datetime.datetime.now().strftime('%Y %B, %-d')}.\n\n"
-            f"1. Identify up to {target_story_count} most important stories, aiming to get close to that number when enough recent, distinct, source-backed stories are available. Return fewer only when the remaining material is weak, duplicate, stale, unverifiable, or gated. "
-            f"2. Considering that the same story may be repeated in multitiple articles from different perspectives and with different details, write a cohesive and concise summary of those top stories. "
-            f"3. The final summary must be in {self.settings.output_language}. "
-            f"4. **Crucially, for every piece of information you include, you MUST cite the source using a Markdown link like this: ([feed name](Link)).** "
-            f"5. The final summary MUST be of {target_word_count} words. "
-            f"6. Answer with only the final summary, without introductions nor conclusions. "
-            f"7. {'IMPORTANT: Avoid repeating news that was already covered in the previous digests below. Focus on new developments and different stories. If there are no truly new stories, it is better to say so rather than repeat old news.' if previous_digests_context else ''}\n\n"
-            f"{user_guideline}\n\n"
-            f"Previous digests:\n"
-            f"{context_section}\n\n----------------"
-            f"Article summaries:\n\n{concatenated_summaries}"
-        )
 
         repeated_news_instruction = (
             "IMPORTANT: Avoid repeating news that was already covered in the previous digests below. Focus on new developments and different stories. If there are no truly new stories, it is better to say so rather than repeat old news."
@@ -1017,6 +686,72 @@ Article summaries:
                     "Selection advantage: passed collection filter with above-average information density."
                 )
             final_summary = "\n\n".join(fallback_items)
+
+        if self.settings.fill_to_target:
+            source_links = {str(article.link) for article in effectively_summarized_articles}
+
+            def distinct_sourced_items(text: str) -> List[str]:
+                distinct = []
+                used_links = set()
+                for item in re.split(r"(?m)^\d+\.\s+", text)[1:]:
+                    links = {link for link in source_links if f"]({link})" in item}
+                    if links - used_links:
+                        distinct.append(item.strip())
+                        used_links.update(links)
+                return distinct
+
+            item_count = len(re.findall(r"(?m)^\d+\.\s+", final_summary))
+            distinct_items = distinct_sourced_items(final_summary)
+            if item_count != target_story_count or len(distinct_items) != item_count:
+                print(f"Collection has {item_count}/{target_story_count} stories; requesting a source-backed revision.")
+                revision_prompt = f"""Revise the draft into exactly {target_story_count} distinct news items.
+Use ONLY the verified candidate facts and links below. Select additional unused events
+when the draft is short; merge duplicate documents of one event before counting.
+Do not invent facts, sources or events, or split one event merely to reach the count.
+Do not reuse the same candidate article link in a second item. A heading such as
+"additional details" from an already-used article does not qualify as a new story.
+Each item must contain an original candidate source link, its publication date,
+a concise summary and a selection advantage. Preserve the draft's useful coverage.
+Write in {self.settings.output_language}, numbered consecutively from 1 to {target_story_count}.
+Section focus: {collection_prompt or "A general news digest."}
+
+Verified candidates:
+{concatenated_summaries}
+
+Draft:
+{final_summary}
+"""
+                revised = await self._summarize_text_content(
+                    text_content=concatenated_summaries, prompt=revision_prompt,
+                    model_name=self.settings.light_model, title="Collection Count Revision", timeout=300,
+                )
+                items = re.split(r"(?m)^\d+\.\s+", revised)[1:]
+                if len(items) == target_story_count and len(distinct_sourced_items(revised)) == target_story_count:
+                    final_summary = revised
+                else:
+                    print(f"Count revision was incomplete; filling unused, distinct source-backed stories.")
+                    distinct_items = distinct_items[:target_story_count]
+                    used_articles = [
+                        article for article in effectively_summarized_articles
+                        if any(f"]({article.link})" in item for item in distinct_items)
+                    ]
+                    for article in effectively_summarized_articles:
+                        if len(distinct_items) >= target_story_count:
+                            break
+                        if article in used_articles or any(
+                            self.selector.is_strong_duplicate(article, existing)
+                            for existing in used_articles
+                        ):
+                            continue
+                        distinct_items.append(
+                            f"**{article.title}** ([{article.feed_name or 'Source'}]({article.link}))\n"
+                            f"发布日期：{article.published_date.astimezone(ZoneInfo('Asia/Shanghai')).date()}\n"
+                            f"{article.summary}"
+                        )
+                        used_articles.append(article)
+                    final_summary = "\n\n".join(
+                        f"{index}. {item}" for index, item in enumerate(distinct_items, 1)
+                    )
 
         return (
             final_summary or "Could not generate collection summary.",

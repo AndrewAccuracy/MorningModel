@@ -1,3 +1,20 @@
+reading_guide_enabled = true
+
+[editorial_settings]
+enabled = true
+batch_size = 12
+concurrency = 3
+verifications_per_collection = 16
+max_output_tokens = 8192
+review_max_output_tokens = 16384
+retry_max_output_tokens = 32768
+merge_review_batch_size = 4
+max_model_calls = 200
+max_model_calls_per_day = 200
+search_results = 6
+verification_searches = 12
+source_chars = 6000
+
 [llm_settings]
 reasoner_model = "openai/gpt-4o"
 light_model = "openai/gpt-4o-mini"
@@ -44,9 +61,9 @@ collection_summary_prompt_template = """你是“AI + Finance 国际晨报邮件
 请基于下面的文章摘要，选出 {n_most_important_news} 条最重要新闻，生成一个中文栏目。
 要求：
 1. 严格服从栏目定位：{user_guideline}
-2. 每条必须保留原文标题；
+2. 每条必须保留原文标题，编号后的首行标题用 **加粗标题**，下一行写来源，正文使用普通段落；栏目要求的研究问题、主要结果、局限标签应保留，不新增其他栏目标题或字体样式；
 3. 每条必须包含来源 Markdown 链接，格式类似 ([Source](Link))；
-4. 每条包含 2-4 句中文摘要；
+4. 每条包含充分解释事实、背景和影响的中文摘要，通常2-4句，复杂内容可展开；不得只保留前三条详细内容或把其余条目压缩为一句话；研究栏目按其问题/结果/局限结构组织；
 5. 每条最后必须补一句“入选优势：...”，说明它相对于普通候选条目的优势；
 6. 最多输出 {n_most_important_news} 条；宁可少于 {n_most_important_news} 条，也不要补水、凑数或重复同一主线；
 7. 同一事件/同一产品发布/同一政策信号的多篇文章只能合并为一条，选择最可靠来源作为主引用，可在同条中补充其他来源；
@@ -94,5 +111,6 @@ history_retention_days = 14
 [output_settings]
 output_type = "email"      # Options: "github_release", "email"
 email_provider = "icloud"  # Supported: gmail, outlook, icloud, qq, 163, 126, yahoo, zoho, custom
+# Optional failure address via BETTER_MORNING_FAILURE_RECIPIENT in .env.local
 # smtp_server and smtp_port are set automatically by email_provider.
 # Override them here only if you use a custom/self-hosted SMTP server.

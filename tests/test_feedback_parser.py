@@ -1,4 +1,4 @@
-from better_morning.feedback_parser import FEEDBACK_PREFIX, parse_feedback_email
+from better_morning.memory.feedback_parser import FEEDBACK_PREFIX, parse_feedback_email
 
 
 def test_parse_feedback_email_with_chinese_prefix():

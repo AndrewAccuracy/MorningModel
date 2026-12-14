@@ -1,8 +1,8 @@
 from datetime import datetime, timezone
 import json
 
-from better_morning.rss_fetcher import Article
-from better_morning.search_memory import SearchMemory
+from better_morning.models import Article
+from better_morning.memory.search_memory import SearchMemory
 
 
 def _article(title: str, link: str, summary: str = "summary") -> Article:

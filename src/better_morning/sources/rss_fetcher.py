@@ -1,5 +1,5 @@
 from typing import List, Optional
-from pydantic import BaseModel, HttpUrl
+from pydantic import HttpUrl
 import feedparser
 import requests
 from datetime import datetime, timezone, timedelta
@@ -8,32 +8,14 @@ import json
 import os
 import time
 import random
-from urllib.parse import urlparse
+from urllib.parse import urljoin, urlparse
 import re
 
-from .config import RSSFeed
-from .prompt_security import sanitize_untrusted_text
-from .article_utils import title_signature
-
-
-class Article(BaseModel):
-    id: str  # Unique identifier, e.g., link
-    title: str
-    link: HttpUrl
-    source_url: Optional[HttpUrl] = None
-    feed_name: Optional[str] = None
-    published_date: datetime
-    summary: Optional[str] = None
-    content: Optional[str] = None  # For text-based content
-    raw_content: Optional[bytes] = None  # For binary content like PDFs
-    content_type: Optional[str] = None  # E.g., 'application/pdf'
-    follow_article_links: Optional[bool] = (
-        None  # Per-article link following setting from source
-    )
-    filter_query: Optional[str] = None
-    filter_model: Optional[str] = None
-    credibility_tier: Optional[int] = None
-    readership_tier: Optional[int] = None
+from better_morning.models import Article
+from better_morning.config import RSSFeed
+from better_morning.prompt_security import sanitize_untrusted_text
+from better_morning.article_utils import title_signature
+from better_morning.sources.feed_adapters import fetch_discovery_feed
 
 
 # Custom JSON encoder for datetime objects
@@ -56,6 +38,18 @@ class RSSFetcher:
         self._domain_last_access = {}
         # Track fetch statistics
         self.fetch_stats = {}
+
+    def _resolve_article_link(self, link: str, feed_url: str) -> str:
+        """Repair scheme-less same-host links before history checks and fetching."""
+        base = urlparse(feed_url)
+        if link.startswith(f"{base.netloc}/"):
+            link = f"{base.scheme}://{link}"
+        resolved = urlparse(urljoin(feed_url, link))
+        # Feedparser may already have joined a bare hostname onto the feed path.
+        host_in_path = f"/{base.netloc}/"
+        if resolved.netloc == base.netloc and host_in_path in resolved.path:
+            resolved = resolved._replace(path="/" + resolved.path.split(host_in_path, 1)[1])
+        return resolved.geturl()
 
     def _get_history_file_path(self, collection_name: str) -> str:
         history_dir = "history"
@@ -307,7 +301,8 @@ class RSSFetcher:
         self._domain_last_access[domain] = time.time()
 
     def _fetch_feed_with_retry(
-        self, feed_url: str, timeout: int = 30, max_retries: int = 3
+        self, feed_url: str, timeout: int = 30, max_retries: int = 3,
+        feed_type: str = "rss",
     ) -> Optional[feedparser.FeedParserDict]:
         """Fetch RSS feed with exponential backoff retry logic."""
         import socket
@@ -320,7 +315,11 @@ class RSSFetcher:
                 socket.setdefaulttimeout(timeout)
 
                 # Parse the feed
-                feed = feedparser.parse(feed_url)
+                feed = (
+                    feedparser.parse(feed_url)
+                    if feed_type == "rss"
+                    else fetch_discovery_feed(feed_url, feed_type, timeout)
+                )
 
                 # Restore original timeout
                 socket.setdefaulttimeout(original_timeout)
@@ -474,9 +473,6 @@ class RSSFetcher:
             for article in historical_articles.values()
             if article.title
         }
-        all_fetched_articles_for_history: List[Article] = list(
-            historical_articles.values()
-        )
 
         # Calculate cutoff date for age filtering
         cutoff_date = self._calculate_cutoff_date(max_age, collection_name)
@@ -486,6 +482,7 @@ class RSSFetcher:
             print("No age filtering applied")
 
         for feed_config in self.feeds:
+            new_count_before_feed = len(new_articles)
             print(f"Fetching articles from {feed_config.name} ({feed_config.url})")
             try:
                 # Apply rate limiting per domain
@@ -495,9 +492,12 @@ class RSSFetcher:
                 # Fetch feed with retry logic using per-feed settings
                 timeout = feed_config.timeout or 30
                 max_retries = feed_config.max_retries or 3
-                feed = self._fetch_feed_with_retry(
-                    str(feed_config.url), timeout, max_retries
-                )
+                if feed_config.feed_type == "rss":
+                    feed = self._fetch_feed_with_retry(str(feed_config.url), timeout, max_retries)
+                else:
+                    feed = self._fetch_feed_with_retry(
+                        str(feed_config.url), timeout, max_retries, feed_type=feed_config.feed_type
+                    )
 
                 if feed is None:
                     self._record_fetch_result(
@@ -509,16 +509,28 @@ class RSSFetcher:
                 # Filter out articles that are already in history, then apply max_articles limit
                 entries = feed.entries
                 available_entries = []
+                title_pattern = (
+                    re.compile(feed_config.include_title_pattern, re.IGNORECASE)
+                    if feed_config.include_title_pattern else None
+                )
 
                 for entry in entries:
+                    entry.link = self._resolve_article_link(entry.link, str(feed_config.url))
                     article_id = entry.link  # Using link as a unique ID
                     entry_title = sanitize_untrusted_text(getattr(entry, "title", ""))
+                    if title_pattern and not title_pattern.search(entry_title):
+                        continue
                     entry_signature = title_signature(entry_title)
                     # Skip articles already in history (previously selected)
                     if (
                         article_id not in historical_articles
                         and entry_signature not in historical_title_signatures
                     ):
+                        entry_date = self._parse_entry_datetime(entry)
+                        if cutoff_date is not None and (
+                            entry_date is None or self._is_article_too_old(entry_date, cutoff_date)
+                        ):
+                            continue
                         available_entries.append(entry)
 
                 # Now apply max_articles limit to the filtered entries
@@ -578,13 +590,10 @@ class RSSFetcher:
                         readership_tier=feed_config.readership_tier,
                     )
                     new_articles.append(article)
-                    all_fetched_articles_for_history.append(
-                        article
-                    )  # Add to list for saving history
 
                 # Record successful fetch
                 self._record_fetch_result(
-                    feed_config, True, article_count=len(available_entries)
+                    feed_config, True, article_count=len(new_articles) - new_count_before_feed
                 )
 
             except Exception as e:

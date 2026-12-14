@@ -12,8 +12,8 @@ import sys
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
-from better_morning.feedback_memory import FeedbackMemory
-from better_morning.feedback_parser import FEEDBACK_PREFIX, parse_feedback_email
+from better_morning.memory.feedback_memory import FeedbackMemory
+from better_morning.memory.feedback_parser import FEEDBACK_PREFIX, parse_feedback_email
 
 
 def decode_mime(value: str | bytes | None) -> str:

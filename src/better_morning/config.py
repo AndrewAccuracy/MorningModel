@@ -1,5 +1,5 @@
 from typing import List, Optional, Literal, Union
-from pydantic import BaseModel, HttpUrl, Field, validator
+from pydantic import BaseModel, HttpUrl, Field, field_validator
 import toml
 import os
 import re
@@ -11,6 +11,8 @@ class LLMSettings(BaseModel):
     light_model: str = ""
     temperature: float = 0.7
     n_most_important_news: int = 5
+    candidate_multiplier: int = Field(default=3, ge=1, le=10)
+    fill_to_target: bool = False
     k_words_each_summary: int = 100
     prompt_template: Optional[str] = None  # Collection-specific prompt or for filtering
     article_selection_prompt_template: Optional[str] = None
@@ -53,11 +55,31 @@ class OutputSettings(BaseModel):
     smtp_username_env: Optional[str] = "BETTER_MORNING_SMTP_USERNAME"
     smtp_password_env: Optional[str] = "BETTER_MORNING_SMTP_PASSWORD"
     recipient_email_env: Optional[str] = "BETTER_MORNING_RECIPIENT_EMAIL"
+    failure_recipient_email: Optional[str] = None
     github_token_env: Optional[str] = "BETTER_MORNING_GITHUB_TOKEN"
 
 
 # --- Global Configuration ---
+class EditorialSettings(BaseModel):
+    enabled: bool = False
+    batch_size: int = Field(default=12, ge=1, le=30)
+    concurrency: int = Field(default=3, ge=1, le=5)
+    verifications_per_collection: int = Field(default=16, ge=1)
+    max_output_tokens: int = Field(default=8192, ge=512, le=32768)
+    review_max_output_tokens: int = Field(default=16384, ge=512, le=32768)
+    retry_max_output_tokens: int = Field(default=32768, ge=512, le=32768)
+    merge_review_batch_size: int = Field(default=4, ge=1, le=12)
+    max_model_calls: int = Field(default=200, ge=1)
+    max_model_calls_per_day: int = Field(default=200, ge=1)
+    search_results: int = Field(default=6, ge=1, le=15)
+    verification_searches: int = Field(default=12, ge=0, le=60)
+    source_chars: int = Field(default=16000, ge=2000, le=60000)
+    review_model: Optional[str] = None
+
+
 class GlobalConfig(BaseModel):
+    editorial_settings: EditorialSettings = Field(default_factory=EditorialSettings)
+    reading_guide_enabled: bool = False
     llm_api_token_env: str = (
         "BETTER_MORNING_LLM_API_KEY"  # Default env var for LLM API token
     )
@@ -81,6 +103,8 @@ class GlobalConfig(BaseModel):
 # --- RSS Feed Definition ---
 class RSSFeed(BaseModel):
     url: HttpUrl
+    feed_type: Literal["rss", "gov_policy", "eastmoney", "icbc_announcements"] = "rss"
+    include_title_pattern: Optional[str] = None
     name: Optional[str] = None  # Name is optional now
     max_articles: Optional[int] = None  # Max articles to fetch from this feed
     follow_article_links: Optional[bool] = None  # Per-source link following setting
@@ -90,6 +114,12 @@ class RSSFeed(BaseModel):
     filter_model: Optional[str] = None
     credibility_tier: Optional[int] = None  # 1-5 manual source trust override
     readership_tier: Optional[int] = None  # 1-5 manual audience reach override
+
+    @field_validator("include_title_pattern")
+    def validate_title_pattern(cls, value):
+        if value:
+            re.compile(value)
+        return value
 
 
 # --- Collection-specific overrides (for parsing TOML) ---
@@ -102,7 +132,7 @@ class CollectionOverrides(BaseModel):
         None  # Maximum age for articles (e.g., "2d", "24h", "last-digest")
     )
 
-    @validator("max_age")
+    @field_validator("max_age")
     def validate_max_age(cls, v):
         if v is None:
             return v
@@ -121,6 +151,8 @@ class CollectionOverrides(BaseModel):
 class Collection(BaseModel):
     name: str
     feeds: List[RSSFeed]
+    weekly_review: bool = False
+    discovery_queries: List[str] = Field(default_factory=list)
     # These will hold the *resolved* settings after merging with global
     llm_settings: LLMSettings
     filter_settings: FilterSettings
@@ -320,6 +352,8 @@ def load_global_config(path: str = GLOBAL_CONFIG_FILE) -> GlobalConfig:
             config = GlobalConfig(**data)
         config = apply_llm_env_overrides(config)
         config = apply_email_provider_overrides(config)
+        if recipient := os.getenv("BETTER_MORNING_FAILURE_RECIPIENT", "").strip():
+            config.output_settings.failure_recipient_email = recipient
 
         # After loading, immediately try to resolve the API key
         try:
@@ -430,6 +464,8 @@ def load_collection(collection_path: str, global_config: GlobalConfig) -> Collec
         return Collection(
             name=collection_data["name"],
             feeds=[RSSFeed(**f) for f in collection_data["feeds"]],
+            weekly_review=collection_data.get("weekly_review", False),
+            discovery_queries=collection_data.get("discovery_queries", []),
             llm_settings=resolved_llm_settings,
             filter_settings=resolved_filter_settings,
             content_extraction_settings=resolved_content_extraction_settings,

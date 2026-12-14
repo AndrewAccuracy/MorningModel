@@ -85,6 +85,19 @@ LOW_SIGNAL_TERMS = {
 }
 
 HIGH_IMPACT_TERMS = {
+    "a股",
+    "上证",
+    "深证",
+    "创业板",
+    "三大指数",
+    "收评",
+    "成交额",
+    "股东会",
+    "股东大会",
+    "分红",
+    "降准",
+    "降息",
+    "证监会",
     "acquisition",
     "agent",
     "antitrust",
@@ -160,7 +173,7 @@ def normalize_title(title: str) -> str:
     normalized = (title or "").lower()
     normalized = re.sub(r"\[[^\]]+\]", " ", normalized)
     normalized = re.sub(r"\([^\)]*\)", " ", normalized)
-    normalized = re.sub(r"[^a-z0-9\s]", " ", normalized)
+    normalized = re.sub(r"[^a-z0-9\u4e00-\u9fff\s]", " ", normalized)
     normalized = re.sub(r"\s+", " ", normalized).strip()
     return normalized
 

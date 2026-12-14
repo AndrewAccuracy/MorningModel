@@ -1,9 +1,15 @@
-name = "Finance Top 10"
-max_age = "7d"
+name = "Finance Top 15"
+discovery_queries = [
+  "global economy central banks",
+  "stock markets bonds",
+  "oil energy markets",
+]
+max_age = "1d"
 follow_article_links = false
+weekly_review = false
 
 collection_prompt = """
-请输出“Finance Top 10”。
+请输出“Finance Top 5”。
 目标是形成一份偏 FT / WSJ 风格的国际宏观与市场晨报，而不是泛财经杂讯。
 请优先覆盖：
 1. 全球经济与政策主线：央行、利率、通胀、就业、增长、财政、贸易、地缘风险；
@@ -14,8 +20,8 @@ collection_prompt = """
 这不是泛商业/创投列表。私募融资、单家公司商业模式、初创公司融资和人物观点可以入选，
 但必须能连接到一条更大的市场主线：公开市场定价、指数/行业领导力、信用/流动性、
 能源价格、地缘风险溢价、资本开支周期、风险偏好或资本从一个主题迁移到另一个主题。
-如果正文看起来只是订阅页、注册页或缺少可验证事实，不要选入最终 Top 10。
-在可验证、近 7 天且不重复的前提下，请尽量让最终列表接近 10 条；如果某条是单家公司、
+如果正文看起来只是订阅页、注册页或缺少可验证事实，不要选入最终 Top 5。
+在可验证、近 24 小时且不重复的前提下，请尽量让最终列表不超过 5 条；如果某条是单家公司、
 单行业或政策/市场基础设施新闻，只要能解释公开市场定价、资本配置、流动性、风险偏好、
 供应链/能源价格或今日市场叙事，也可以入选。
 
@@ -30,7 +36,7 @@ collection_prompt = """
 """
 
 [llm_settings]
-n_most_important_news = 10
+n_most_important_news = 5
 k_words_each_summary = 140
 
 [filter_settings]
@@ -236,4 +242,17 @@ follow_article_links = false
 filter_query = """
 Include only posts with macro, markets, industrial policy, technology economics, geopolitics, growth, trade, labor, or capital-allocation relevance.
 Exclude domestic politics commentary unless it has clear market or macro implications.
+"""
+
+[[feeds]]
+url = "https://www.bis.org/doclist/cbspeeches.rss"
+name = "BIS Central Bank Speeches"
+max_articles = 12
+follow_article_links = false
+credibility_tier = 5
+readership_tier = 4
+filter_query = """
+Include central-bank speeches only when they signal a material change in
+monetary policy, inflation, growth, financial stability, liquidity, or market
+regulation. Exclude ceremonial remarks and repeated policy positions.
 """
